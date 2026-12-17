@@ -522,4 +522,42 @@ def test_a_refused_ordinary_request_reaches_the_caller_as_a_client_error() -> No
     assert str(caught.value) == REASON
 
 
+def test_a_tracked_refusal_beats_a_colliding_pooled_message() -> None:
+    """A pooled message under the reported id must not shadow a tracked refusal."""
+    processor = _Processor()
+    # Late sibling parked under an ID reused as the next request's reported ID.
+    note_admission_rejections(
+        processor, [carrying(admission_rejected("cmpl-1-0-aaa", "old"), "cmpl-1-0-aaa")]
+    )
+    ids = submit_request(processor, "cmpl-1-0-aaa", "cmpl-1-0-aaa-0-bbb")
+    note_admission_rejections(
+        processor,
+        [carrying(admission_rejected("cmpl-1-0-aaa-0-bbb", "current"), "cmpl-1-0-aaa-0-bbb")],
+    )
+
+    with pytest.raises(VLLMValidationError) as caught:
+        raise_if_error(processor, "cmpl-1-0-aaa", ids)
+
+    assert str(caught.value) == "current"
+    assert ids.refusal_reason is None
+    # The unrelated pooled entry was neither returned nor cleared.
+    assert take_admission_rejection(client(processor), "cmpl-1-0-aaa") == "old"
+
+
+def test_a_tracked_fault_does_not_clear_a_colliding_pooled_message() -> None:
+    """A tracked non-refusal fault stays 500 without consuming a colliding pool entry."""
+    processor = _Processor()
+    note_admission_rejections(
+        processor, [carrying(admission_rejected("cmpl-1-0-aaa", "old"), "cmpl-1-0-aaa")]
+    )
+    ids = submit_request(processor, "cmpl-1-0-aaa", "cmpl-1-0-aaa-0-bbb")
+    note_admission_rejections(processor, [error_output("cmpl-1-0-aaa-0-bbb")])
+
+    with pytest.raises(GenerationError):
+        raise_if_error(processor, "cmpl-1-0-aaa", ids)
+
+    # Without a tracked fault or refusal, the direct-ID pool fallback still answers.
+    assert take_admission_rejection(client(processor), "cmpl-1-0-aaa", _tracker()) == "old"
+
+
 pytestmark = pytest.mark.cpu_test

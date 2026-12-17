@@ -232,8 +232,9 @@ def take_admission_rejection(
     prefix match would let one caller's name claim another request's refusal and
     report a real engine fault as a client mistake.
 
-    When ``engine_request_ids`` is provided, aggregate across its tracked ids
-    and answer with a refusal only when none of them failed otherwise.
+    When ``engine_request_ids`` is provided, aggregate across its tracked ids,
+    answer with a refusal only when none of them failed otherwise, and consult
+    the direct-id pool under ``request_id`` only when no tracked reason exists.
     """
     processor = getattr(engine_client, "output_processor", None)
     if processor is None:
@@ -244,7 +245,6 @@ def take_admission_rejection(
         if in_flight:
             for i in engine_request_ids:
                 in_flight.pop(i, None)
-        direct_message = rejections.pop(request_id, None) if rejections else None
         if rejections:
             for i in engine_request_ids:
                 rejections.pop(i, None)
@@ -253,7 +253,8 @@ def take_admission_rejection(
         engine_request_ids.refusal_reason = None
         if owner_fault:
             return None
-        return direct_message if direct_message is not None else owner_message
+        if owner_message is not None:
+            return owner_message
     return rejections.pop(request_id, None) if rejections else None
 
 
