@@ -2354,6 +2354,8 @@
     "tests/v1/engine/test_beam_admission_rejection_reporting.py::test_a_refused_sibling_does_not_answer_for_an_engine_fault": "l1",
     "tests/v1/engine/test_beam_admission_rejection_reporting.py::test_a_stream_keeps_the_engine_requests_of_the_task_that_made_it": "l1",
     "tests/v1/engine/test_beam_admission_rejection_reporting.py::test_a_stream_restores_the_callers_context_after_exit": "l1",
+    "tests/v1/engine/test_beam_admission_rejection_reporting.py::test_a_tracked_fault_does_not_clear_a_colliding_pooled_message": "l1",
+    "tests/v1/engine/test_beam_admission_rejection_reporting.py::test_a_tracked_refusal_beats_a_colliding_pooled_message": "l1",
     "tests/v1/engine/test_beam_admission_rejection_reporting.py::test_an_engine_client_without_an_output_processor_is_unaffected": "l1",
     "tests/v1/engine/test_beam_admission_rejection_reporting.py::test_an_engine_request_does_not_answer_for_another_request": "l1",
     "tests/v1/engine/test_beam_admission_rejection_reporting.py::test_an_id_that_extends_another_does_not_claim_its_refusal": "l1",
