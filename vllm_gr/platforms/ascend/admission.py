@@ -15,54 +15,28 @@ from vllm_gr.config.models import (
     runtime_constraint_table,
 )
 from vllm_gr.platforms.errors import GRDeviceRequestError
+from vllm_gr.platforms.npu.admission import validate_unconstrained_steps
 
 if TYPE_CHECKING:
     from vllm_gr.config import GRConfig
     from vllm_gr.v1.beam.batch_contracts import BeamBatchRequest
 
 
-# Full-vocabulary Beam has its own validated horizon. SID projection and
-# Constraint Table generation retain their independent three-stage contract.
-NPU_UNCONSTRAINED_MAX_GENERATED_TOKENS = 6
-_NPU_KV_REORDER_BUFFER_BYTES = 95 * 1024
-
-
-def _validate_extended_unconstrained_kv_capacity(config: Any, capacity: int) -> None:
-    """Keep newly admitted suffixes within the native KV reorder buffer."""
+def local_kv_geometry(config: Any) -> tuple[int | None, int | None]:
+    """Query native KV geometry after tensor-parallel placement is known."""
     try:
         model = config.model_config
         heads = model.get_num_kv_heads(getattr(config, "parallel_config", None))
         head_size = model.get_head_size()
-    except (AttributeError, TypeError, ValueError) as exc:
-        raise ValueError(
-            "NPU unconstrained beam_search above three tokens requires model KV-head geometry"
-        ) from exc
+    except (AttributeError, TypeError, ValueError):
+        return None, None
     if type(heads) is not int or heads < 1 or type(head_size) is not int or head_size < 1:
         raise ValueError("NPU unconstrained beam_search requires positive integer KV-head geometry")
-    # SelectUnsharedKV divides its 95 KiB region by head size when tiling,
-    # but copies the full configured suffix for every selected head. FP16
-    # and BF16 both occupy two bytes. Check pool capacity even for shorter
-    # requests; request.max_tokens does not change the physical KV stride.
-    tile_heads = _NPU_KV_REORDER_BUFFER_BYTES // 2 // head_size
-    copy_bytes = min(heads, tile_heads) * capacity * head_size * 2
-    if tile_heads == 0 or copy_bytes > _NPU_KV_REORDER_BUFFER_BYTES:
-        raise ValueError(
-            "NPU unconstrained beam_search configured KV suffix exceeds "
-            "the SelectUnsharedKV 95 KiB buffer; reduce beam.max_decode_steps "
-            "or use a model with fewer KV heads or a smaller head size"
-        )
-
-
-def validate_npu_unconstrained_runner(config: Any) -> None:
-    """Check the catalog-free NPU adapter before model or request allocation."""
-    if getattr(config, "use_v2_model_runner", False):
-        raise ValueError(
-            "NPU unconstrained beam_search requires ModelRunner V1; set VLLM_USE_V2_MODEL_RUNNER=0"
-        )
+    return heads, head_size
 
 
 def validate_npu_device_config(
-    config: Any, gr_config: GRConfig, request: BeamBatchRequest | None = None
+    gr_config: GRConfig, request: BeamBatchRequest | None = None
 ) -> None:
     """Validate NPU deployment and request capabilities before allocation."""
     parent_widths = gr_config.deployment.candidate_width
@@ -74,19 +48,7 @@ def validate_npu_device_config(
     ):
         raise ValueError("independent per-step candidate_width schedules require CUDA")
     if unconstrained:
-        validate_npu_unconstrained_runner(config)
-        # Keep admission bounded to the validated decision/KV/graph horizon;
-        # this does not admit CUDA's arbitrary generation horizons.
-        if gr_config.beam_max_decode_steps > NPU_UNCONSTRAINED_MAX_GENERATED_TOKENS or (
-            request is not None
-            and request.beam_params.max_tokens > NPU_UNCONSTRAINED_MAX_GENERATED_TOKENS
-        ):
-            raise ValueError(
-                "NPU unconstrained beam_search supports "
-                f"1..{NPU_UNCONSTRAINED_MAX_GENERATED_TOKENS} generated tokens"
-            )
-        if gr_config.beam_max_decode_steps > 3:
-            _validate_extended_unconstrained_kv_capacity(config, gr_config.beam_max_decode_steps)
+        validate_unconstrained_steps(gr_config, request.beam_params.max_tokens if request else 0)
         # Public matching schedules describe K == W at each stage. Their
         # maximum is workspace capacity, not a fixed K for dynamic requests.
         # Keep the fixed-width check for internal scalar configurations and
@@ -140,29 +102,3 @@ def validate_npu_device_config(
                 raise GRDeviceRequestError(
                     f"NPU per_parent_beam_widths exceeds constraint_table.max_top_k={max_top_k}"
                 )
-
-
-def validate_decode_token_budget(request: BeamBatchRequest, config: Any) -> None:
-    """Fit physical Decode rows in the native ModelRunner's token buffers."""
-    device = getattr(getattr(config, "device_config", None), "device", None)
-    if str(device).split(":")[0] != "npu" or request.beam_params.max_tokens == 1:
-        return
-    budget = getattr(getattr(config, "scheduler_config", None), "max_num_batched_tokens", None)
-    if budget is None:
-        return
-    params = request.beam_params
-    # Prefill produces the first winners. Each remaining invocation consumes
-    # the preceding stage's winners; the final output is never a model input.
-    input_width = (
-        params.beam_width
-        if params.dynamic_beam_widths is None
-        else max(params.dynamic_beam_widths[:-1])
-    )
-    physical_tokens = len(request.items) * input_width
-    if physical_tokens > budget:
-        raise ValueError(
-            f"NPU Beam Decode requires {physical_tokens} physical tokens "
-            f"(batch_size={len(request.items)} * peak_input_width={input_width}), "
-            f"exceeding max_num_batched_tokens={budget}; increase the token budget "
-            "or reduce the batch size or Decode input widths"
-        )

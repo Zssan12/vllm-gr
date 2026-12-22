@@ -8,13 +8,40 @@ but implement the handoff differently.
 
 ## Scheduling model
 
+### Scheduler selection
+
+With Beam enabled, GR selects `GRAsyncScheduler` for vLLM's standard
+`AsyncScheduler`. Native FCFS and priority policies remain available.
+Engines without Beam keep their native scheduler selection.
+
+A platform that needs a vendor scheduling pass can return an importable,
+module-level class from `GRPlatform.get_gr_scheduler_cls(native_scheduler_cls)`:
+
+```python
+class VendorGRScheduler(GRSchedulerMixin, VendorAsyncScheduler):
+    pass
+```
+
+Return the same class for both `VendorAsyncScheduler` and `VendorGRScheduler`
+so the EngineCore recheck is idempotent. Return `None` for other classes.
+GR writes the path to an engine-local scheduler config. Keep the mixin first
+and inherit its `schedule()` so GR admission wraps one vendor pass through
+`super()`. Verify the vendor's queue, cancellation and completion behavior
+before opting in. Undeclared custom schedulers, including Ascend's
+batch-job-aware and short-request-first policies, fail at Beam startup.
+
 ### Batch ownership
 
 The GR scheduler gives one fixed batch at a time ownership of native
-scheduling, in arrival order. While a batch owns execution, the native
+scheduling. With the default FCFS policy, waiting batches are selected in
+submission order. With the priority policy, the first request in each batch
+sets its order by numeric priority, arrival time and request ID. Lower
+priority values are selected first. While a batch owns execution, the native
 scheduler can see and schedule only that batch's members: ordinary requests
 are held back, and any allocation outside the owner raises. Up to two stages
-of the owning batch can await acknowledgement.
+of the owning batch can await acknowledgement. The scheduler selects waiting
+batches when unpaused and can reconsider its selection until the first stage
+is issued.
 
 ### Native request accounting
 
@@ -46,12 +73,11 @@ uses its own stream.
 | Orange | Host layout preparation and the next Decode. |
 | Cyan | Status copy on its own stream. |
 
-The two model runners hand off host buffers differently:
-
-| First Decode after Prefill | When the worker can update native request state |
-| --- | --- |
-| CUDA ModelRunner V1 | After the input event, when present. Prefill can still be reading pinned host buffers that the update will reuse, so the stage fence waits for it. |
-| CUDA ModelRunner V2 | As soon as the layout is ready. V2 builds a fresh input batch for every step and reuses no pinned host buffers, so its fence is a no-op. |
+The CUDA ModelRunner V2 can update native request state as soon as the first
+Decode layout is ready. Native Prefill builds a fresh `InputBatch` for every
+step, so the native-output fence over Prefill inputs is a no-op. GR Decode
+still reuses two pinned host slots and waits for a slot's previous H2D copy
+when necessary before overwriting it.
 
 ## Ascend stage execution
 
@@ -89,18 +115,11 @@ success and releases the owner before admitting the next batch. See
 
 ## Configuration
 
-The packaged Beam configuration uses these native vLLM options at startup.
-Batch and token budgets are described in the
-[configuration reference](../../configuration/README.md#asynchronous-scheduling).
-
-```yaml
-async-scheduling: true
-enable-chunked-prefill: false
-```
+Use the [asynchronous scheduling settings and token budgets](../../configuration/README.md#asynchronous-scheduling).
 
 ## Performance
 
-Use the [Beam performance workload](../../cli/bench/beam_performance.md) to
+Use the [Beam performance workload](../../benchmarking/throughput.md#controlled-beam-latency) to
 measure a specific scheduler revision. Keep the model, prompt, batch size,
 beam width and Prefill mode fixed across runs. The workload reports JSON
 timings and does not emit a timeline; use an external profiler to check whether
@@ -108,12 +127,14 @@ host preparation overlaps the previous GPU stage.
 
 ## Validation
 
-The [OneRec scheduler system test](../../../tests/e2e/test_onerec_v1_scheduler_st.py)
-covers offline and online execution on both CUDA runners, including retirement
-at result delivery; on Ascend, the [worker](../../../tests/v1/worker/test_npu_model_runner_patch.py),
-[cleanup](../../../tests/v1/worker/test_npu_stage_preparation_rollback.py) and
-[dynamic-width](../../../tests/e2e/test_npu_dynamic_beam_st.py) tests cover row
-counts, failure recovery and eager or graph execution.
+The [OneRec scheduler system test](../../../tests/e2e/test_onerec_scheduler_gpu.py)
+covers offline and online execution on CUDA ModelRunner V2, including retirement
+at result delivery. On Ascend, the
+[stage tests](../../../tests/ascend/test_gr_stage.py) check session ownership
+and constraint leases. The [output tests](../../../tests/ascend/test_async_output.py)
+check that retirement drains pending output exactly once. The
+[dynamic-width test](../../../tests/e2e/test_dynamic_beam_npu.py) covers eager
+and graph execution.
 
 ## Source map
 
@@ -121,10 +142,9 @@ counts, failure recovery and eager or graph execution.
 | --- | --- |
 | [GR scheduler](../../../vllm_gr/v1/core/sched/beam_async_scheduler.py) | Stage issue, ownership filtering, acknowledgements and retirement. |
 | [CUDA stage runner](../../../vllm_gr/v1/worker/cuda/gpu_beam_stage_runner.py) | Orders device work and status copies. |
-| [V1 hooks](../../../vllm_gr/v1/worker/cuda/v1/gpu_beam_stage_runner_v1.py) | Implements the pinned-host-buffer fence after Prefill. |
-| [V2 hooks](../../../vllm_gr/v1/worker/cuda/v2/gpu_beam_stage_runner_v2.py) | Reuses no host buffers, so its fence is a no-op. |
-| [Ascend stage runner](../../../vllm_gr/v1/worker/npu/npu_beam_stage_runner.py) | Executes and samples a pending stage. |
+| [CUDA hooks](../../../vllm_gr/v1/worker/cuda/v2/gpu_beam_stage_runner_v2.py) | Native Prefill builds a fresh `InputBatch`, so the Prefill fence is a no-op; GR Decode reuses pinned host slots. |
+| [Ascend Beam runner](../../../vllm_gr/platforms/npu/beam_runner.py) | Executes and samples a pending stage. |
 
 [Beam batch execution](beam_batch_execution.md#validation-boundaries) defines
-admission. The [OneRec walkthrough](../../user_guide/onerec_quickstart.md) shows
+admission. The [constraint-table example](../../configuration/constraint_tables.md#configure-the-engine) shows
 a complete request.

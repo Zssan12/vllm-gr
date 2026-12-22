@@ -28,6 +28,7 @@ def process_input_sockets(
 
     import msgspec
     import zmq
+    from vllm.exceptions import VLLMValidationError
     from vllm.multimodal.cache import MultiModalCacheMissError
     from vllm.utils.network_utils import make_zmq_socket
     from vllm.v1.engine import EngineCoreRequest
@@ -38,7 +39,12 @@ def process_input_sockets(
         decode_engine_core_payload,
     )
 
-    decoders = build_engine_core_decoders(self.tensor_ipc_receiver)
+    config = self.vllm_config
+    decoders = build_engine_core_decoders(
+        self.tensor_ipc_receiver,
+        enable_prompt_embeds=config.model_config.enable_prompt_embeds,
+        uni_executor=config.parallel_config.distributed_executor_backend == "uni",
+    )
 
     with ExitStack() as stack, zmq.Context() as ctx:
         input_sockets = [
@@ -64,16 +70,17 @@ def process_input_sockets(
 
         # Register sockets with poller.
         poller = zmq.Poller()
+        if coord_socket is not None:
+            if coord_socket.recv() != b"READY":
+                raise RuntimeError("Expected READY from DP coordinator")
+            poller.register(coord_socket, zmq.POLLIN)
+
         # Upstream owns the complete post-initialization configuration schema.
         ready_response = self._make_ready_response()
         ready_payload = msgspec.msgpack.encode(ready_response)
         for input_socket in input_sockets:
             input_socket.send(ready_payload)
             poller.register(input_socket, zmq.POLLIN)
-
-        if coord_socket is not None:
-            assert coord_socket.recv() == b"READY"
-            poller.register(coord_socket, zmq.POLLIN)
 
         ready_event.set()
         del ready_event
@@ -97,6 +104,9 @@ def process_input_sockets(
                         request = self.preprocess_add_request(req)
                     except MultiModalCacheMissError as error:
                         self._handle_mm_cache_miss(req, error)
+                        continue
+                    except VLLMValidationError as error:
+                        self._handle_request_validation_error(req, error)
                         continue
                     except Exception:
                         self._handle_request_preproc_error(req)

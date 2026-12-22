@@ -35,6 +35,9 @@ class _Backend:
         self.close_calls = 0
         self.vocab_slice: tuple[int, int] | None = None
 
+    def disable_vocab_slice(self) -> None:
+        self.vocab_slice = None
+
     def close(self) -> None:
         self.close_calls += 1
 
@@ -393,6 +396,13 @@ def test_canonical_cuda_tp_falls_back_to_full_projection(monkeypatch: pytest.Mon
         gathered.append(logits)
         return logits
 
+    from vllm_gr.v1.worker.cuda.v2.gpu_model_runner_v2_patch import (
+        configure_vocab_slice,
+    )
+    from vllm_gr.v1.worker.cuda.v2.gpu_model_runner_v2_resources import (
+        close_v2_model_runtime,
+    )
+
     def weights(runner: Any) -> str:
         with set_current_vllm_config(VllmConfig()):
             runner.model = torch.nn.Sequential(LogitsProcessor(32000))
@@ -408,7 +418,12 @@ def test_canonical_cuda_tp_falls_back_to_full_projection(monkeypatch: pytest.Mon
     )
     hidden = torch.randn(2, 8)
     try:
-        assert make_load_model_with_constraint_backend(weights)(runner) == "loaded"
+        assert (
+            make_load_model_with_constraint_backend(
+                weights, prepare_backend=configure_vocab_slice, close_runtime=close_v2_model_runtime
+            )(runner)
+            == "loaded"
+        )
         assert runner.constraint_backend.get() is backend
         assert backend.vocab_slice is None
         assert runner.model[0]._gr_vocab_slice is None
@@ -417,7 +432,7 @@ def test_canonical_cuda_tp_falls_back_to_full_projection(monkeypatch: pytest.Mon
         assert len(gathered) == 1 and gathered[0].shape == (2, 256)
         assert not hasattr(head, "_sliced_weight")
     finally:
-        make_shutdown_with_constraint_backend()(runner)
+        make_shutdown_with_constraint_backend(close_runtime=close_v2_model_runtime)(runner)
 
 
 def test_two_runners_keep_independent_projection_windows(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -431,7 +446,10 @@ def test_two_runners_keep_independent_projection_windows(monkeypatch: pytest.Mon
 
     from vllm_gr.config import ConstraintBackendKind
     from vllm_gr.constraints import loader
-    from vllm_gr.v1.worker.sliced_logits_patch import apply_sliced_logits_patch
+    from vllm_gr.v1.worker.sliced_logits_patch import (
+        apply_sliced_logits_patch,
+        gr_vocab_slice,
+    )
 
     apply_sliced_logits_patch()
     backends = []
@@ -443,14 +461,23 @@ def test_two_runners_keep_independent_projection_windows(monkeypatch: pytest.Mon
     queue = iter(backends)
     monkeypatch.setattr(loader, "load_constraint_backend", lambda **kwargs: next(queue))
 
+    from vllm_gr.v1.worker.cuda.v2.gpu_model_runner_v2_patch import (
+        configure_vocab_slice,
+    )
+    from vllm_gr.v1.worker.cuda.v2.gpu_model_runner_v2_resources import (
+        close_v2_model_runtime,
+    )
+
     def weights(runner: Any) -> None:
         runner.model_memory_usage = 0
         with set_current_vllm_config(VllmConfig()):
             runner.model = torch.nn.Sequential(LogitsProcessor(32000))
         runner.model[0]._gather_logits = lambda logits: logits
 
-    load = make_load_model_with_constraint_backend(weights)
-    close = make_shutdown_with_constraint_backend()
+    load = make_load_model_with_constraint_backend(
+        weights, prepare_backend=configure_vocab_slice, close_runtime=close_v2_model_runtime
+    )
+    close = make_shutdown_with_constraint_backend(close_runtime=close_v2_model_runtime)
     a, b, full = _runner(), _runner(), _runner()
     try:
         load(a)
@@ -471,11 +498,17 @@ def test_two_runners_keep_independent_projection_windows(monkeypatch: pytest.Mon
         hidden = torch.randn(2, 8)
         expected = head(hidden)
         for runner, offset in ((a, 3), (b, 40)):
-            actual = runner.model[0]._get_logits(hidden, head, None)
+            torch.testing.assert_close(runner.model[0]._get_logits(hidden, head, None), expected)
+            with gr_vocab_slice():
+                actual = runner.model[0]._get_logits(hidden, head, None)
             torch.testing.assert_close(actual, expected[:, offset : offset + 5])
+        configure_vocab_slice(a, SimpleNamespace(vocab_slice=(50, 3)))
+        assert a.model[0]._gr_vocab_slice == (3, 5)
         close(b)
-        torch.testing.assert_close(a.model[0]._get_logits(hidden, head, None), expected[:, 3:8])
-        torch.testing.assert_close(full.model[0]._get_logits(hidden, head, None), expected)
+        assert b.model[0]._gr_vocab_slice is None
+        with gr_vocab_slice():
+            torch.testing.assert_close(a.model[0]._get_logits(hidden, head, None), expected[:, 3:8])
+            torch.testing.assert_close(full.model[0]._get_logits(hidden, head, None), expected)
         assert full.model[0]._gr_vocab_slice is None
         close(a)
         assert backends[0].close_calls == backends[1].close_calls == 1

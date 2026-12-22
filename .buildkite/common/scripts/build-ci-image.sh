@@ -11,6 +11,25 @@ repository="${VLLM_GR_CI_IMAGE_REPOSITORY:-public.ecr.aws/q9t5s3a7/vllm-ci-test-
 image="${repository}:vllm-gr-${BUILDKITE_COMMIT}"
 dockerfile="docker/Dockerfile.ci"
 builder="vllm-gr-builder"
+npu_build_files=()
+case "${1:-cuda}" in
+  cuda)
+    # Keep the production recipe and cache key unchanged during the canary.
+    if [[ "${VLLM_GR_CUDA_CI_LAYERED:-0}" == 1 ]]; then
+      dockerfile="docker/Dockerfile.ci.candidate"
+      image="${image}-layered"
+    fi
+    ;;
+  npu)
+    image="${repository}:vllm-gr-npu-${BUILDKITE_COMMIT}-a2"
+    dockerfile="docker/Dockerfile.npu.ci"
+    npu_build_files=(docker/npu-ci.hcl docker/ascend/runtime-constraints.txt
+      docker/ascend/triton-torch-cxx20.patch docker/ascend/xllm-ops-info.patch
+      tools/npu/build_xllm_binding.py tools/packaging/apply_gr_cli_patch.py
+      docs/cli/patches/vllm-0.36.0rc0-gr-cli.patch)
+    ;;
+  *) echo "Usage: $0 [cuda|npu]" >&2; exit 2 ;;
+esac
 
 if [[ "$repository" == public.ecr.aws/* ]]; then
   aws ecr-public get-login-password --region us-east-1 \
@@ -18,12 +37,18 @@ if [[ "$repository" == public.ecr.aws/* ]]; then
 fi
 
 cache_key="$(sha256sum "$dockerfile" "${dockerfile}.dockerignore" pyproject.toml setup.py \
-  tools/packaging/git_version.py requirements/*.txt | sha256sum | cut -c1-16)"
+  tools/packaging/git_version.py requirements/*.txt "${npu_build_files[@]}" | sha256sum | cut -c1-16)"
 cache_ref="${repository}:vllm-gr-deps-cache-${cache_key}"
 echo "Building ${image} with cache ${cache_ref}"
 
 docker buildx inspect "$builder" >/dev/null 2>&1 \
   || docker buildx create --name "$builder" --driver docker-container
+if [[ "${1:-cuda}" == npu ]]; then
+  exec docker buildx bake --builder "$builder" --file docker/npu-ci.hcl --push \
+    --progress=plain --set "npu.tags=$image" \
+    --set "npu.cache-from=type=registry,ref=${cache_ref}" \
+    --set "npu.cache-to=type=registry,ref=${cache_ref},mode=max,compression=zstd" npu
+fi
 docker buildx build --builder "$builder" --push --progress=plain \
   --cache-from "type=registry,ref=${cache_ref}" \
   --cache-to "type=registry,ref=${cache_ref},mode=max,compression=zstd" \

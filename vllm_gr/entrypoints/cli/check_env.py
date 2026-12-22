@@ -16,19 +16,11 @@ class CheckEnvSubcommand(CLISubcommand):
 
     @staticmethod
     def cmd(args: argparse.Namespace) -> None:
-        from vllm.platforms import current_platform
+        from vllm_gr.platforms import get_current_gr_platform, npu_platform_plugin
 
-        from vllm_gr.platforms.compat import check_vllm_runtime
-
-        detected_device = str(current_platform.device_type)
-        require_npu = bool(args.npu or detected_device == "npu")
-        if require_npu:
-            from vllm_gr.platforms.ascend.environment import check_ascend_environment
-
-            report = check_ascend_environment(require_npu_platform=True)
-        else:
-            report = check_vllm_runtime()
-            report["platform"] = detected_device
+        if args.npu and npu_platform_plugin() is None:
+            raise RuntimeError("--npu requires the native Ascend platform")
+        report = get_current_gr_platform().check_cli_environment()
 
         print("vLLM-GR environment check passed")
         for name, value in report.items():
@@ -42,8 +34,7 @@ class CheckEnvSubcommand(CLISubcommand):
             self.name,
             help="Validate vLLM-GR runtime dependencies.",
             description=(
-                "Validate vLLM/vLLM-Ascend versions, the selected platform, "
-                "and the active Triton-Ascend backend."
+                "Validate the installed vLLM-GR runtime and the selected accelerator backend."
             ),
             usage="%(prog)s --gr [--npu]",
         )

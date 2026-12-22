@@ -31,7 +31,7 @@ Local files adapted from vLLM, with the upstream path at the revision above:
     vllm/benchmarks/lib/endpoint_request_func.py
   collect_env.py
     vllm/collect_env.py
-  tests/kernels/attention/test_beam_short_suffix.py
+  tests/kernels/attention/test_beam_short_suffix_gpu.py
     tests/kernels/test_compressor_kv_cache.py
   tools/pre_commit/check_spdx_header.py
     tools/pre_commit/check_spdx_header.py
@@ -73,18 +73,10 @@ benchmarks/open_one_rec/; paths on the right are under
 benchmarks/benchmark/tasks/v1_0/ upstream:
   base_evaluator.py                     base_evaluator.py
   open_one_rec_loader.py                base_loader.py
-  tasks/item_understand/__init__.py     item_understand/__init__.py
-  tasks/item_understand/config.py       item_understand/config.py
-  tasks/item_understand/evaluator.py    item_understand/evaluator.py
-  tasks/item_understand/utils.py        item_understand/utils.py
   tasks/label_pred/__init__.py          label_pred/__init__.py
   tasks/label_pred/config.py            label_pred/config.py
   tasks/label_pred/evaluator.py         label_pred/evaluator.py
   tasks/label_pred/utils.py             label_pred/utils.py
-  tasks/rec_reason/__init__.py          rec_reason/__init__.py
-  tasks/rec_reason/config.py            rec_reason/config.py
-  tasks/rec_reason/evaluator.py         rec_reason/evaluator.py
-  tasks/rec_reason/utils.py             rec_reason/utils.py
   tasks/recommendation/__init__.py      recommendation/__init__.py
   tasks/recommendation/config.py        recommendation/config.py
   tasks/recommendation/evaluator.py     recommendation/evaluator.py
@@ -96,16 +88,7 @@ is not changed by a source header:
   benchmarks/open_one_rec/qwen3_soft_switch.jinja2
   benchmarks/open_one_rec/qwen3_soft_switch.jinja2.license
 
-The LLM-as-Judge prompts below are the upstream prompt constants moved out of
-the code into data files, each with a separate attribution file. Their text is
-unchanged; only the final space is stored as a newline and restored on load.
-Paths on the left are under benchmarks/open_one_rec/prompts/; the right column
-names the upstream constant under benchmarks/benchmark/tasks/v1_0/:
-  item_understand_wip_extraction.txt    item_understand/utils.py WIP_EXTRACTION_PROMPT
-  item_understand_wip_matching.txt      item_understand/utils.py WIP_MATCHING_PROMPT
-  rec_reason_evaluation.txt             rec_reason/utils.py EVALUATION_PROMPT
-
-These notices concern the imported code, template and prompts; they do not
+These notices concern the imported code and template; they do not
 grant rights to external evaluation datasets referenced by that code.
 
 SMG gRPC schemas and generated bindings
@@ -277,3 +260,32 @@ test/python_test/ and their copyright statement:
     (Copyright 2025 and 2026 The xLLM Authors. All Rights Reserved.)
 
 This NOTICE is informational and does not modify any applicable license.
+
+Native Ascend backend
+Copyright contributors to the vLLM-GR project
+
+Native platform, worker and attention contracts follow vLLM v0.34.0
+and were investigated against vLLM-Ascend commit 65cfb06d07df9954bad4ddaa7d9e4f1fb18b84be
+(Apache License 2.0):
+https://github.com/vllm-project/vllm/tree/v0.34.0
+https://github.com/vllm-project/vllm-ascend/tree/65cfb06d07df9954bad4ddaa7d9e4f1fb18b84be
+The native runner implements these contracts independently and uses the xLLM
+custom_ops_lib ABI at commit 6bda7623e4b07374e936d91a5b2dde9242c656f8:
+https://github.com/xLLM-AI/xllm-ops/tree/6bda7623e4b07374e936d91a5b2dde9242c656f8
+
+The A2 QKV split, Q/K RMSNorm and NeoX RoPE SIMD kernel in
+vllm_gr/platforms/npu/ops/qkv_kernel.py is adapted from
+vLLM-Ascend v0.30.0rc2, ops/triton/linearnorm/split_qkv_rmsnorm_rope.py
+(Copyright (c) 2025 Huawei Technologies Co., Ltd., Apache License 2.0):
+https://github.com/vllm-project/vllm-ascend/blob/v0.30.0rc2/vllm_ascend/ops/triton/linearnorm/split_qkv_rmsnorm_rope.py
+The independent kernel uses the public Triton-Ascend 3.6.0.post2 runtime.
+
+Static/SuperKernel and Ascend 950 capability integration reference:
+vLLM-Ascend v0.34.0rc1 (Apache License 2.0), compilation/compiler_interface.py,
+compilation/static_kernel.py, compilation/acl_graph.py and device/hardware.py:
+https://github.com/vllm-project/vllm-ascend/tree/v0.34.0rc1
+
+The A2 full-head NeoX rotary kernel in vllm_gr/platforms/npu/ops/rope.py
+is adapted from vLLM-Ascend v0.34.0rc1, vllm_ascend/ops/triton/rope.py
+(Copyright (c) 2025 Huawei Technologies Co., Ltd., Apache License 2.0):
+https://github.com/vllm-project/vllm-ascend/blob/v0.34.0rc1/vllm_ascend/ops/triton/rope.py

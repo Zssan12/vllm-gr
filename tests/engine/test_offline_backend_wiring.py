@@ -147,7 +147,9 @@ def _install_fake_vllm_modules(monkeypatch: pytest.MonkeyPatch) -> None:
         # device_type keeps the check on the version-only path.
         "vllm.platforms": _module(
             "vllm.platforms",
-            current_platform=SimpleNamespace(device_type="cpu"),
+            current_platform=SimpleNamespace(
+                device_type="cpu", is_cuda=lambda: False, _enum=SimpleNamespace(name="CPU")
+            ),
         ),
         # The entrypoint imports tokenizer types at runtime; the
         # real ``vllm.tokenizers`` package pulls in ``vllm.utils.import_utils``,
@@ -344,6 +346,20 @@ class TestGrllmCanonicalConstruction:
         assert native.items() <= llm._last_kwargs.items()
         assert "vllm_gr" in llm._last_kwargs["additional_config"]
         assert not hasattr(llm, "constraint_strategy")
+
+    @pytest.mark.l1  # type: ignore[misc]
+    def test_shutdown_uses_platform_timeout_from_construction(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        gr = self._import_gr(monkeypatch)
+        platform = SimpleNamespace(worker_shutdown_timeout=23, default_worker_decision=None)
+        with mock.patch("vllm_gr.platforms.get_current_gr_platform", return_value=platform):
+            llm = gr.GRLLM(model="model")
+        engine = llm.llm_engine
+        platform.worker_shutdown_timeout = 0
+        with mock.patch("vllm_gr.entrypoints.common.lifecycle.shutdown_sync_engine") as shutdown:
+            llm.shutdown()
+        shutdown.assert_called_once_with(engine, worker_timeout=23)
 
     @pytest.mark.parametrize(
         "kwargs",

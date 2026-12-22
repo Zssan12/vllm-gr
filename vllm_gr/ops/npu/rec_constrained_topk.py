@@ -10,9 +10,11 @@ from typing import cast
 
 import torch
 
+from vllm_gr.config.models import MAX_CONSTRAINT_CANDIDATE_WIDTH
 from vllm_gr.ops.npu._xllm_loader import custom_ops as _custom_ops
 
-MAX_TOP_K = 256
+# One source of truth for the candidate-width ceiling across devices.
+MAX_TOP_K = MAX_CONSTRAINT_CANDIDATE_WIDTH
 NPUConstraintOp = Callable[..., tuple[torch.Tensor, torch.Tensor]]
 
 
@@ -49,6 +51,13 @@ def resolve_rec_constrained_topk_npu() -> NPUConstraintOp:
     return cast(NPUConstraintOp, op)
 
 
+def _resolve_degree_bound(offsets: torch.Tensor, bound: int, name: str) -> int:
+    actual = int((offsets[1:] - offsets[:-1]).max().item()) if offsets.numel() > 1 else 0
+    if bound < 0 or (bound != 0 and bound < actual):
+        raise ValueError(f"{name} must be 0 (auto) or at least {actual}, got {bound}")
+    return bound or actual
+
+
 def rec_constrained_topk_npu(
     logits: torch.Tensor,
     sequence_group: torch.Tensor,
@@ -66,6 +75,10 @@ def rec_constrained_topk_npu(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Call the fused NPU operator using the shared operator signature.
 
+    Resolve zero degree bounds from CSR offsets and reject undersized bounds
+    before dispatch. The runtime constraint backend uses validated table
+    metadata with the resolved native callable instead of this checked wrapper.
+
     bf16 logits are widened to fp32 before dispatch. The fused kernel's bf16
     load path reads stale unified-buffer data on ascend910b and produces
     garbage logprobs, while its fp32 path is correct; bf16 -> fp32 is a
@@ -76,6 +89,14 @@ def rec_constrained_topk_npu(
         raise RuntimeError(
             f"NPU rec_constrained_topk is unavailable ({unavailable_reason()}); "
             "use the Torch implementation instead"
+        )
+    if current_step == 1:
+        max_prefix1_degree = _resolve_degree_bound(
+            prefix1_offsets, max_prefix1_degree, "max_prefix1_degree"
+        )
+    elif current_step == 2:
+        max_prefix2_degree = _resolve_degree_bound(
+            prefix2_value_offsets, max_prefix2_degree, "max_prefix2_degree"
         )
     if logits.dtype == torch.bfloat16:
         logits = logits.to(torch.float32)

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 """Exercise Beam extension parameters through the upstream HTTP routes."""
 
+import asyncio
 from collections.abc import Iterator
 from types import SimpleNamespace
 from typing import Any
@@ -21,8 +22,102 @@ from vllm.entrypoints.openai.completion.protocol import (
 )
 from vllm.entrypoints.serve.engine import protocol as engine_protocol
 
-from vllm_gr.entrypoints.openai.beam_search_patch import patch_sampling
+from vllm_gr.entrypoints.openai.beam_search_patch import (
+    patch_beam_render_admission,
+    patch_sampling,
+)
 from vllm_gr.sampling_params import BeamSearchParams
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("owner_module", "owner_name", "method"),
+    [
+        ("vllm.entrypoints.generate.base.serving", "GenerateBaseServing", "_preflight"),
+        (
+            "vllm.entrypoints.openai.chat_completion.serving",
+            "OpenAIServingChat",
+            "render_chat_request",
+        ),
+        (
+            "vllm.entrypoints.openai.completion.serving",
+            "OpenAIServingCompletion",
+            "render_completion_request",
+        ),
+    ],
+)
+def test_preflight_patch_detects_lost_binding(
+    monkeypatch: pytest.MonkeyPatch, owner_module: str, owner_name: str, method: str
+) -> None:
+    from importlib import import_module
+
+    from vllm_gr.entrypoints.openai.beam_search_patch import (
+        _validate_beam_render_admission,
+    )
+
+    patch_beam_render_admission()
+    assert _validate_beam_render_admission() is None
+    owner = getattr(import_module(owner_module), owner_name)
+    monkeypatch.setattr(owner, method, getattr(owner, method).__wrapped__)
+    assert method in (_validate_beam_render_admission() or "")
+    patch_beam_render_admission()
+    assert _validate_beam_render_admission() is None
+
+
+def test_gr_beam_preflight_counts_prompt_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm.entrypoints.generate.base.serving import GenerateBaseServing
+    from vllm.entrypoints.openai.chat_completion.serving import OpenAIServingChat
+    from vllm.entrypoints.openai.completion.serving import OpenAIServingCompletion
+
+    for cls, method in (
+        (GenerateBaseServing, "_preflight"),
+        (OpenAIServingChat, "render_chat_request"),
+        (OpenAIServingCompletion, "render_completion_request"),
+    ):
+        monkeypatch.setattr(cls, method, getattr(cls, method))
+    patch_beam_render_admission()
+    patch_beam_render_admission()
+    preflight_counts: list[int] = []
+
+    async def check_model(request: Any) -> None:
+        await asyncio.sleep(0)
+
+    async def render(request: Any, *, skip_mm_cache: bool = False, tok_params: Any = None) -> Any:
+        assert not skip_mm_cache and tok_params is None
+        return request
+
+    serving = SimpleNamespace(
+        _check_model=check_model,
+        online_renderer=SimpleNamespace(render_completion=render, render_chat=render),
+        engine_client=SimpleNamespace(
+            errored=False,
+            check_admission=preflight_counts.append,
+            vllm_config=SimpleNamespace(
+                additional_config={
+                    "vllm_gr": {"gr": {"beam_width": [128] * 3, "candidate_width": [128] * 3}},
+                }
+            ),
+        ),
+    )
+    serving._preflight = lambda n: GenerateBaseServing._preflight(serving, n)
+    completion = CompletionRequest(model="test", prompt=[[1], [2]], n=128, use_beam_search=True)
+    chat = ChatCompletionRequest(
+        model="test", messages=[{"role": "user", "content": "hello"}], n=128, use_beam_search=True
+    )
+    ordinary = CompletionRequest(model="test", prompt=[1], n=3)
+
+    async def run() -> None:
+        expected = [completion, chat, ordinary]
+        actual = await asyncio.gather(
+            OpenAIServingCompletion.render_completion_request(serving, completion),
+            OpenAIServingChat.render_chat_request(serving, chat),
+            OpenAIServingCompletion.render_completion_request(serving, ordinary),
+        )
+        assert all(a is e for a, e in zip(actual, expected, strict=True))
+
+    asyncio.run(run())
+    assert preflight_counts == [2, 1, 3]
+    assert completion.n == chat.n == 128
 
 
 @pytest.fixture  # type: ignore[misc]
@@ -127,3 +222,62 @@ def test_chat_http_handles_replaced_usage_info(
 
 
 pytestmark = pytest.mark.cpu_test
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("rank", [False, True, 0.0, -1, 2])  # type: ignore[misc]
+def test_direct_serving_rejects_invalid_dp_rank(rank: Any) -> None:
+    from vllm.exceptions import VLLMValidationError
+
+    from vllm_gr.entrypoints.openai.serving_engine import _resolve_data_parallel_rank
+
+    parallel = SimpleNamespace(data_parallel_size=2)
+    client = SimpleNamespace(vllm_config=SimpleNamespace(parallel_config=parallel))
+    with pytest.raises(VLLMValidationError):
+        asyncio.run(_resolve_data_parallel_rank(client, rank))
+    assert asyncio.run(_resolve_data_parallel_rank(client, 0)) == 0
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("count", [False, True])  # type: ignore[misc]
+def test_non_beam_anthropic_render_arguments(monkeypatch: pytest.MonkeyPatch, count: bool) -> None:
+    from unittest.mock import AsyncMock, Mock
+
+    from vllm.entrypoints.anthropic import serving
+    from vllm.entrypoints.anthropic.api_router import router
+    from vllm.entrypoints.anthropic.protocol import AnthropicMessagesResponse
+
+    patch_beam_render_admission()
+    chat = ChatCompletionRequest(model="test", messages=[{"role": "user", "content": "hello"}])
+    params = object()
+    monkeypatch.setattr(serving, "apply_max_tokenize_tokens", lambda *_: params)
+    monkeypatch.setattr(ChatCompletionRequest, "build_tok_params", lambda *_: params)
+    handler: Any = serving.AnthropicServingMessages.__new__(serving.AnthropicServingMessages)
+    handler.disabled_thinking_effort_resolver = AsyncMock()
+    handler._merge_inline_system = False
+    handler.to_chat_completion_request = Mock(return_value=chat)
+    handler.model_config = SimpleNamespace()
+    handler.max_tokenize_tokens = 128
+    handler._check_model = AsyncMock(return_value=None)
+    handler._preflight = Mock()
+    render = AsyncMock(return_value=([], [{"prompt_token_ids": [1, 2]}]))
+    handler.online_renderer = SimpleNamespace(render_chat=render)
+
+    async def complete(request: ChatCompletionRequest, raw_request: Request) -> Any:
+        await handler.render_chat_request(request)
+        return AnthropicMessagesResponse.model_construct(id="msg_test")
+
+    handler.create_chat_completion = complete
+    app = FastAPI()
+    app.include_router(router)
+    app.state.anthropic_serving_messages = handler
+    payload: dict[str, Any] = {"model": "test", "messages": [{"role": "user", "content": "hello"}]}
+    if not count:
+        payload["max_tokens"] = 4
+    with TestClient(app) as client:
+        response = client.post(
+            "/v1/messages/count_tokens" if count else "/v1/messages", json=payload
+        )
+    assert response.status_code == 200, response.text
+    assert response.json()["input_tokens" if count else "id"] == (2 if count else "msg_test")
+    render.assert_awaited_once_with(chat, tok_params=params if count else None, skip_mm_cache=count)

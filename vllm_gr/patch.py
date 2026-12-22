@@ -14,32 +14,25 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING
 
-from vllm_gr.v1.attention import selector_patch
-from vllm_gr.v1.worker import sliced_logits_patch
-
 if TYPE_CHECKING:
-    from vllm_gr.platforms.interface import GRBackendProvider
+    from vllm_gr.platforms.interface import GRPlatform
 
 logger = logging.getLogger("vllm_gr.patch")
 
 # Semantic ownership, independent of which process orchestrates an installer.
-# Built-in providers declare their hardware-owned IDs in ``patch_ids``.
+# Backend ownership is recorded only in the authoritative inventory.
 # These independent architectural assertions are checked against the authoritative
 # docs/design/patch_inventory.yaml; they do not drive installation. See the ownership
 # rationale in docs/design/runtime_patch_inventory.md.
 CORE_PATCH_IDS = (
     "GR-PATCH-000",
-    "GR-PATCH-001",
-    "GR-PATCH-003",
     "GR-PATCH-004",
     "GR-PATCH-005",
     "GR-PATCH-007",
     "GR-PATCH-008",
     "GR-PATCH-009",
     "GR-PATCH-010",
-    "GR-PATCH-013",
     "GR-PATCH-015",
-    "GR-PATCH-022",
 )
 
 
@@ -118,7 +111,6 @@ def install_engine_session_hooks() -> None:
 def _validate_engine_session_hooks() -> str | None:
     """Verify every target mutated by the grouped Beam engine installer."""
 
-    from vllm_gr.v1.core.sched.scheduler_patch import validate_scheduler_patch
     from vllm_gr.v1.engine.core_client_patch import (
         validate_async_llm_patch,
         validate_engine_clients_patch,
@@ -128,7 +120,6 @@ def _validate_engine_session_hooks() -> str | None:
         validate_engine_core_request_patch,
     )
     from vllm_gr.v1.engine.wire import validate_request_types_patch
-    from vllm_gr.v1.worker.model_runner_patch import validate_model_runner_patch
 
     failures = tuple(
         detail
@@ -138,8 +129,6 @@ def _validate_engine_session_hooks() -> str | None:
             validate_async_llm_patch(),
             validate_engine_core_entrypoint_patch(),
             validate_engine_core_request_patch(),
-            validate_scheduler_patch(),
-            validate_model_runner_patch(),
         )
         if detail is not None
     )
@@ -150,12 +139,6 @@ def _required_beam_patches() -> tuple[BeamPatch, ...]:
     """Return the required frontend patch plan."""
 
     return (
-        _module_patch(
-            "flat_logprobs",
-            "vllm_gr.v1.engine.logprobs_patch",
-            "patch_flat_logprobs",
-            "validate_flat_logprobs_patch",
-        ),
         _module_patch(
             "openai_beam_search",
             "vllm_gr.entrypoints.openai.beam_search_patch",
@@ -191,24 +174,6 @@ def _engine_core_beam_patches() -> tuple[BeamPatch, ...]:
             "vllm_gr.v1.engine.engine_core_patch",
             "apply_engine_core_request_patches",
             "validate_engine_core_request_group",
-        ),
-        _module_patch(
-            "kv_hash_memo",
-            "vllm_gr.v1.core.kv_cache_utils",
-            "apply_kv_hash_memo_patch",
-            "validate_kv_hash_memo_patch",
-        ),
-        _module_patch(
-            "scheduler",
-            "vllm_gr.v1.core.sched.scheduler_patch",
-            "apply_scheduler_patch",
-            "validate_scheduler_patch",
-        ),
-        _module_patch(
-            "model_runner",
-            "vllm_gr.v1.worker.model_runner_patch",
-            "apply_worker_patches",
-            "validate_model_runner_patch",
         ),
     )
 
@@ -267,7 +232,7 @@ def initialize_engine_core_beam_patches() -> BeamPatchReport:
     return _initialize_beam_patch_plan(_engine_core_beam_patches())
 
 
-def _apply_gr_beam_patches() -> int:
+def _apply_gr_beam_patches(integration: "GRPlatform") -> int:
     """Apply Beam patches through the single production initialization path.
 
     These patches are independent from the GR core type replacement patches
@@ -275,8 +240,10 @@ def _apply_gr_beam_patches() -> int:
     """
     patch_count = initialize_required_beam_patches().applied_count
 
-    if sliced_logits_patch.apply_sliced_logits_patch():
-        patch_count += 1
+    if integration.enable_sliced_logits_patch:
+        from vllm_gr.v1.worker.sliced_logits_patch import apply_sliced_logits_patch
+
+        patch_count += int(apply_sliced_logits_patch())
 
     if patch_count > 0:
         logger.info(
@@ -286,29 +253,25 @@ def _apply_gr_beam_patches() -> int:
     return patch_count
 
 
-def _apply_patches(force: bool = False, *, provider: "GRBackendProvider | None" = None) -> int:
+def _apply_patches(force: bool = False, *, integration: "GRPlatform | None" = None) -> int:
     """Apply all runtime patches needed by vllm-gr."""
-    if provider is None:
-        from vllm_gr.platforms.loader import activate_current_backend
+    if integration is None:
+        from vllm_gr.platforms import get_current_gr_platform
 
-        # Fresh workers can call this before provider activation.
-        provider = activate_current_backend()
-    # CUSTOM selection is shared by CUDA and Ascend. Install it before a
-    # provider imports its native worker; it must not become an NPU-only hook.
-    attention_count = selector_patch.apply_custom_attention_backend_patch(force=force)
+        integration = get_current_gr_platform()
     try:
-        # The selected provider installs its early hooks before the Beam
+        # The selected integration installs its early hooks before the Beam
         # plan can discover ModelRunner classes or create worker processes.
-        backend_count: int = provider.apply_runtime_patches(force=force)
+        backend_count: int = integration.prepare_gr_engine()
     except Exception as exc:
         raise RuntimeError(
-            f"Runtime patches for backend {provider.backend_id!r} failed; "
+            f"Runtime patches for backend {integration.backend_id!r} failed; "
             "initialization may be partial, restart the process"
         ) from exc
-    beam_count = _apply_gr_beam_patches()
-    return attention_count + backend_count + beam_count
+    beam_count = _apply_gr_beam_patches(integration)
+    return backend_count + beam_count
 
 
-def re_apply_patches(*, provider: "GRBackendProvider | None" = None) -> int:
+def re_apply_patches(*, integration: "GRPlatform | None" = None) -> int:
     """Recheck live runtime targets and apply the required patches."""
-    return _apply_patches(force=True, provider=provider)
+    return _apply_patches(force=True, integration=integration)

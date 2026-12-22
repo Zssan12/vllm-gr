@@ -9,27 +9,22 @@ from typing import Any
 import pytest
 
 from tests.e2e.model_runner_policy_isolation import startup_expectations
-from tests.e2e.test_modelrunner_v2_stage_parity_st import _SESSIONS
+from tests.e2e.test_modelrunner_stage_parity_gpu import _SESSIONS
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
-    "runner,sizes,max_seqs,enabled,eager,expected",
+    "sizes,max_seqs,enabled,eager,expected",
     [
-        pytest.param("v2", None, 8, True, False, [1, 2, 4], id="default"),
-        pytest.param("v2", None, 1, True, False, [1], id="single-capacity"),
-        pytest.param("v2", None, 3, True, False, [1, 2], id="bounded-capacity"),
-        pytest.param("v2", [1, 6, 8], 7, True, False, [1, 6], id="custom"),
-        pytest.param("v2", None, 8, False, False, [], id="graph-disabled"),
-        pytest.param("v2", None, 8, True, True, [], id="eager"),
-        pytest.param("v1", [1, 6, 8], 8, True, False, [1, 6, 8], id="v1-default"),
-        pytest.param("v1", [1, 6, 8], 7, True, False, [1, 6], id="v1-startup"),
-        pytest.param("v1", None, 8, False, False, [], id="v1-graph-disabled"),
-        pytest.param("v1", None, 8, True, True, [], id="v1-eager"),
+        pytest.param(None, 8, True, False, [1, 2, 4], id="default"),
+        pytest.param(None, 1, True, False, [1], id="single-capacity"),
+        pytest.param(None, 3, True, False, [1, 2], id="bounded-capacity"),
+        pytest.param([1, 6, 8], 7, True, False, [1, 6], id="custom"),
+        pytest.param(None, 8, False, False, [], id="graph-disabled"),
+        pytest.param(None, 8, True, True, [], id="eager"),
     ],
 )
 def test_probe_separates_capture_policy_from_backend_capacity(
     monkeypatch: pytest.MonkeyPatch,
-    runner: str,
     sizes: list[int] | None,
     max_seqs: int,
     enabled: bool,
@@ -44,17 +39,17 @@ def test_probe_separates_capture_policy_from_backend_capacity(
         "candidate_width": [128] * 3,
     }
     assert startup_expectations(
-        runner=runner,
+        runner="v2",
         config={**beam, **deployment},
         max_num_seqs=max_seqs,
         enforce_eager=eager,
-    ) == (1024 if runner == "v2" else 128, expected)
+    ) == (1024, expected)
 
 
 @pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.parametrize("length,steps", _SESSIONS)  # type: ignore[misc]
 def test_v2_parity_sessions_pass_constrained_request_validation(length: int, steps: int) -> None:
-    from tests.e2e.test_onerec_v1_scheduler_st import _params
+    from tests.e2e.test_onerec_scheduler_gpu import _params
     from tests.entrypoints.beam_search.test_beam_search_input_processor import (
         _make_engine,
     )

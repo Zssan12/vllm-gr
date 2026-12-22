@@ -6,23 +6,24 @@
 from importlib import import_module
 
 from ..compat import (
+    SUPPORTED_EXTERNAL_ASCEND_VLLM_VERSION,
     SUPPORTED_TRITON_ASCEND_VERSION,
     SUPPORTED_VLLM_ASCEND_VERSION,
-    check_vllm_runtime,
     installed_version,
     require_runtime_version,
 )
 
 
 def check_ascend_environment(*, require_npu_platform: bool = False) -> dict[str, str]:
-    """Validate the complete Ascend runtime used by vllm-gr.
+    """Check pinned package versions and the active Triton-Ascend backend.
 
     Checking the ``triton-ascend`` distribution alone is insufficient because
     the standard Triton wheel installs the same top-level ``triton`` package
     and can overwrite its files. Import the Ascend backend as the authoritative
     check of the module that Python will actually use.
     """
-    report = check_vllm_runtime()
+    # This provider still uses FullAttentionSpec and the pre-0.36 worker API.
+    report = {"vllm": require_runtime_version("vllm", SUPPORTED_EXTERNAL_ASCEND_VLLM_VERSION)}
     report["vllm-ascend"] = require_runtime_version("vllm-ascend", SUPPORTED_VLLM_ASCEND_VERSION)
 
     report["triton-ascend"] = require_runtime_version(
@@ -51,12 +52,29 @@ def check_ascend_environment(*, require_npu_platform: bool = False) -> dict[str,
     if require_npu_platform:
         from vllm.platforms import current_platform
 
-        device_type = str(current_platform.device_type)
-        report["platform"] = device_type
-        if device_type != "npu":
+        from .. import ascend_platform_plugin
+
+        if ascend_platform_plugin() is None:
             raise RuntimeError(
-                "Ascend environment check requires the vLLM NPU platform, "
-                f"but the detected platform device_type is {device_type!r}."
+                f"Ascend environment check requires the vLLM NPU platform, got {current_platform}"
             )
+        report["platform"] = current_platform.device_type
 
     return report
+
+
+def check_fla_runtime() -> dict[str, str]:
+    """Validate the FLA wheel built for this vendor runtime and its GDN operators."""
+    family = import_module("vllm_ascend.device.device_config").get_ascend_device_type().name
+    distribution = f"flash-linear-attention-npu-{family.lower()}"
+    version = require_runtime_version(distribution, "26.11.0.dev20261126")
+    module = "fla_npu.ops.ascendc"
+    try:
+        ops = import_module(module)
+        for name in ("causal_conv1d_fn", "causal_conv1d_update", "recurrent_gated_delta_rule"):
+            getattr(ops, name)
+    except (ImportError, OSError, AttributeError, RuntimeError) as exc:
+        raise RuntimeError(
+            f"Cannot load the Ascend GDN operators from {module} ({distribution} {version}): {exc}"
+        ) from exc
+    return {distribution: version, module: "available"}

@@ -1,59 +1,106 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-"""Worker readiness RPC and cross-worker startup agreement."""
+"""Check actual GR worker initialization before accepting requests."""
 
 from __future__ import annotations
 
 import logging
 from typing import Any
 
-from vllm_gr.config.backend_plan import (
-    BackendPlan,
-    PlanData,
-    read_backend_plan,
+from vllm_gr.config import GRAttentionBackend, GRConfig
+from vllm_gr.config.models import runtime_constraint_table
+from vllm_gr.config.parser import gr_config_to_mapping
+from vllm_gr.v1.worker.readiness import (
+    _checked_decode_mode,
+    _runtime_versions,
+    worker_backend_readiness,
 )
-from vllm_gr.platforms.services import validate_required_services
 
 logger = logging.getLogger(__name__)
 
 
-def worker_backend_readiness(worker: Any) -> dict[str, Any]:
-    """Callable RPC: native executors pass their Worker as the first argument."""
-    from vllm_gr.v1.worker.runner_binding import bind_backend_services
+def validate_worker_readiness(config: Any, reports: Any, *, expected_workers: int) -> int:
+    from vllm_gr.platforms import current_gr_platform
 
-    runner = getattr(worker, "model_runner", None)
-    if runner is None:
-        raise RuntimeError("Worker has no model runner for backend plan validation")
-    binding = bind_backend_services(runner)
-    if binding is None:
-        raise RuntimeError("Worker did not receive the engine backend plan")
-    return binding.report()
-
-
-def validate_worker_readiness(plan: BackendPlan, reports: Any, *, expected_workers: int) -> None:
-    if type(expected_workers) is not int or expected_workers < 1:
-        raise ValueError("Backend readiness requires a positive integer worker count")
     if not isinstance(reports, (list, tuple)) or len(reports) != expected_workers or not reports:
-        raise RuntimeError(f"Backend readiness requires {expected_workers} worker reports")
-    required = plan.required_services
-    services = None
+        raise RuntimeError(f"GR startup requires {expected_workers} worker reports")
+    gr = GRConfig.from_vllm_config(config)
+    expected_config = gr_config_to_mapping(gr)
+    table = runtime_constraint_table(gr)
+    expected_versions = _runtime_versions()
+    platform_cls = type(current_gr_platform)
+    expected_platform = f"{platform_cls.__module__}.{platform_cls.__qualname__}"
+    expected_worker = config.parallel_config.worker_cls
+    if isinstance(expected_worker, type):
+        expected_worker = f"{expected_worker.__module__}.{expected_worker.__qualname__}"
+    first = None
+    trie_count: int | None = None
     for index, report in enumerate(reports):
-        if not isinstance(report, dict):
-            raise RuntimeError(f"Backend worker {index} is not ready")
-        if report.get("ready") is not True:
+        if not isinstance(report, dict) or report.get("ready") is not True:
+            raise RuntimeError(f"GR worker {index} is not ready: {report}")
+        count = report.get("trie_count")
+        if type(count) is not int or count < 1:
+            raise RuntimeError(f"GR worker {index} reported an invalid Trie count")
+        if trie_count is not None and count != trie_count:
+            raise RuntimeError("Workers disagree on the loaded constraint table Trie count")
+        trie_count = count
+        if report.get("platform") != expected_platform:
+            raise RuntimeError(f"GR worker {index} selected a different platform")
+        if report.get("versions") != expected_versions:
+            raise RuntimeError(f"GR worker {index} has different runtime or plugin versions")
+        if expected_worker not in report.get("worker_classes", ()):
+            raise RuntimeError(f"GR worker {index} did not use the configured Worker class")
+        if not isinstance(report.get("runner"), str) or not report["runner"]:
+            raise RuntimeError(f"GR worker {index} did not report an initialized ModelRunner")
+        if report.get("gr_config") != expected_config:
+            raise RuntimeError(f"GR worker {index} received a different GR configuration")
+        length = report.get("max_model_len")
+        if type(length) is not int or not 0 < length <= config.model_config.max_model_len:
+            raise RuntimeError(f"GR worker {index} has an invalid max_model_len")
+        if (
+            table is not None
+            and table.enabled
+            and report.get("constraint_digest") != table.artifact_digest
+        ):
+            raise RuntimeError(f"GR worker {index} loaded a different constraint artifact")
+        if gr.attention_backend is GRAttentionBackend.CUSTOM:
+            implementations = report.get("attention_implementations")
+            if not isinstance(implementations, list) or not implementations:
+                raise RuntimeError(f"GR worker {index} has no Beam attention implementation")
+            for implementation in implementations:
+                if not isinstance(implementation, dict) or any(
+                    not isinstance(implementation.get(field), str) or not implementation[field]
+                    for field in ("backend", "impl")
+                ):
+                    raise RuntimeError(
+                        f"GR worker {index} has an invalid Beam attention implementation"
+                    )
+                mode = _checked_decode_mode(implementation.get("decode_mode"))
+                requested = current_gr_platform.requested_decode_mode(gr)
+                if requested is not None and mode != requested:
+                    raise RuntimeError(
+                        f"GR worker {index} did not select the requested decode mode"
+                    )
+        overrides = getattr(config.attention_config, "backend_per_kind", None) or {}
+        for kind, names in report.get("attention_by_kind", {}).items():
+            expected = overrides.get(kind)
+            if expected is not None and names != [getattr(expected, "name", expected)]:
+                raise RuntimeError(
+                    f"GR worker {index} ignored the explicit {kind} attention backend"
+                )
+        graph = report.get("graph")
+        if not isinstance(graph, dict) or not {"captured", "fallback"} <= graph.keys():
+            raise RuntimeError(f"GR worker {index} did not report graph execution status")
+        if graph["captured"] and (not gr.beam_graph_enabled or config.model_config.enforce_eager):
+            raise RuntimeError(f"GR worker {index} captured graphs for an eager configuration")
+        # These are actual initialized outcomes, not a second configuration plan.
+        if first is not None and report != first:
             raise RuntimeError(
-                f"Backend worker {index} is not ready: {report.get('error', 'unknown error')}"
+                "GR workers disagree on implementations, versions, constraints or graph execution"
             )
-        if report.get("fingerprint") != plan.fingerprint:
-            raise RuntimeError(f"Backend worker {index} plan fingerprint mismatch")
-        reported = report.get("services")
-        if not isinstance(reported, dict):
-            raise RuntimeError(f"Backend worker {index} has no bound services")
-        validate_required_services(plan, required, reported, f"Backend worker {index}")
-        current = PlanData(reported)
-        if services is not None and current != services:
-            raise RuntimeError("Workers disagree on bound backend service implementations")
-        services = current
+        first = report
+    assert trie_count is not None
+    return trie_count
 
 
 def _external_launcher_reports(executor: Any, expected_workers: int) -> list[Any]:
@@ -82,26 +129,30 @@ def _external_launcher_reports(executor: Any, expected_workers: int) -> list[Any
     return reports
 
 
-def verify_engine_backend_readiness(engine: Any) -> None:
-    plan = read_backend_plan(engine.vllm_config)
-    if plan is None:
-        return
-    parallel = getattr(engine.vllm_config, "parallel_config", None)
-    # For native multiprocessing each DP EngineCore owns a TP/PP/PCP executor.
-    expected = getattr(parallel, "world_size", 1)
+def verify_engine_backend_readiness(engine: Any) -> int | None:
+    config = engine.vllm_config
+    gr = GRConfig.from_vllm_config(config)
+    if gr.beam_max_width is None and gr.attention_backend is not GRAttentionBackend.CUSTOM:
+        return None
+    parallel = config.parallel_config
+    expected = parallel.world_size
     try:
-        if (
-            expected > 1
-            and getattr(parallel, "distributed_executor_backend", None) == "external_launcher"
-        ):
+        if gr.beam_max_width is not None:
+            from vllm_gr.v1.engine.core import validate_gr_batch_queue
+
+            validate_gr_batch_queue(engine)
+        if expected > 1 and parallel.distributed_executor_backend == "external_launcher":
             reports = _external_launcher_reports(engine.model_executor, expected)
         else:
             reports = engine.model_executor.collective_rpc(worker_backend_readiness)
-        validate_worker_readiness(plan, reports, expected_workers=expected)
+        trie_count = validate_worker_readiness(config, reports, expected_workers=expected)
+        from vllm_gr.v1.beam.admission import engine_request_validator
+
+        engine._gr_validate_platform_request = engine_request_validator(config)
+        return trie_count
     except BaseException:
         try:
             engine.model_executor.shutdown()
         except Exception:
-            logger.exception("Failed to shut down executor after backend readiness failure")
+            logger.exception("Failed to shut down executor after GR initialization failure")
         raise
-    engine._gr_backend_fingerprint = plan.fingerprint

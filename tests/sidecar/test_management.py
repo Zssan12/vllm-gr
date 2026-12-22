@@ -26,6 +26,15 @@ from vllm_gr.v1.engine.hot_update import (
 )
 
 
+@pytest.fixture
+def reload_platform(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    platform = SimpleNamespace(
+        supports_online_trie_reload=True, canonical_constraint_backend="cuda"
+    )
+    monkeypatch.setattr("vllm_gr.platforms.get_current_gr_platform", lambda **kwargs: platform)
+    return platform
+
+
 class Core:
     def __init__(self) -> None:
         self.vllm_config = SimpleNamespace(model_config=SimpleNamespace(model="/models/v1"))
@@ -120,8 +129,13 @@ def test_failed_native_load_does_not_record_success() -> None:
 
 
 @pytest.mark.l1
-def test_trie_has_only_one_worker_reload_operation() -> None:
+@pytest.mark.parametrize("backend", ["cuda", "platform"])
+def test_trie_has_only_one_worker_reload_operation(
+    reload_platform: SimpleNamespace, backend: str
+) -> None:
     core = Core()
+    reload_platform.canonical_constraint_backend = backend
+    core.vllm_config._vllm_gr_parsed_config.constraint.table.backend.value = backend
     result = reload_trie(core, "/trie/v2", "v2")
     assert result["ok"], result
     assert core.calls == [("reload_trie", ("/trie/v2", "v2"))]
@@ -130,7 +144,9 @@ def test_trie_has_only_one_worker_reload_operation() -> None:
 
 
 @pytest.mark.l1
-def test_trie_worker_failure_does_not_report_a_new_version() -> None:
+def test_trie_worker_failure_does_not_report_a_new_version(
+    reload_platform: SimpleNamespace,
+) -> None:
     core = Core()
     core.worker_failure = "worker"
     assert not reload_trie(core, "/trie/v2", "v2")["ok"]
@@ -156,6 +172,29 @@ def test_versioned_table_reload_switches_without_prepare_or_publish() -> None:
     table.close()
     old.close.assert_called_once()
     new.close.assert_called_once()
+
+
+@pytest.mark.l1
+def test_reload_prepares_before_publication_and_retires_after_lease() -> None:
+    old, rejected, new = _backend(), _backend(), _backend()
+    prepare = Mock(side_effect=[MemoryError("prewarm"), None])
+    table = VersionedConstraintTable(
+        old, loader=Mock(side_effect=[rejected, new]), retention_seconds=0, before_publish=prepare
+    )
+    version, pinned = table.acquire()
+    assert pinned is old
+    with pytest.raises(MemoryError, match="prewarm"):
+        table.reload("next", "v2")
+    rejected.close.assert_called_once()
+    assert table.version == version
+    assert table.current is old
+    assert table.reload("next", "v2") is new
+    assert table.get(version) is old
+    old.close.assert_not_called()
+    table.release(version)
+    old.close.assert_called_once()
+    assert table.get() is new
+    table.close()
 
 
 @pytest.mark.l1
@@ -216,7 +255,7 @@ def test_production_routes_forward_arguments_and_map_errors() -> None:
 @pytest.mark.l1
 def test_runner_keeps_the_same_wrapper_across_reload() -> None:
     from vllm_gr.v1.worker.cuda import gpu_beam_stage_runner as stages
-    from vllm_gr.v1.worker.cuda.v1.gpu_beam_stage_runner_v1 import CudaStageHooksV1
+    from vllm_gr.v1.worker.cuda.v2.gpu_beam_stage_runner_v2 import CudaStageHooksV2
 
     old, new = _backend(), _backend()
     table = VersionedConstraintTable(old, loader=lambda _: new)
@@ -224,12 +263,12 @@ def test_runner_keeps_the_same_wrapper_across_reload() -> None:
     owner = SimpleNamespace(
         closed=False,
         backend=table,
-        hooks=CudaStageHooksV1(SimpleNamespace()),
+        hooks=CudaStageHooksV2(SimpleNamespace()),
     )
     runner = SimpleNamespace(constraint_backend=table, _gr_gpu_stage_runner=owner)
-    assert stages.get_stage_runner(runner, object(), hooks_type=CudaStageHooksV1) is owner
+    assert stages.get_stage_runner(runner, object(), hooks_type=CudaStageHooksV2) is owner
     assert owner.backend is runner.constraint_backend
-    assert owner.backend.info is new.info
+    assert owner.backend.current.info is new.info
     assert not hasattr(runner, "_gr_versioned_constraint_table")
 
 
@@ -333,12 +372,16 @@ def test_pause_returns_upstream_drain_future_without_custom_polling() -> None:
 
 
 @pytest.mark.l1
-@pytest.mark.parametrize("unsupported", ["disabled", "npu", "sync"])
-def test_trie_rejects_unsupported_execution_before_worker_rpc(unsupported: str) -> None:
+@pytest.mark.parametrize("unsupported", ["disabled", "npu", "sync", "unsupported"])
+def test_trie_rejects_unsupported_execution_before_worker_rpc(
+    unsupported: str, reload_platform: SimpleNamespace
+) -> None:
     core = Core()
     config = core.vllm_config._vllm_gr_parsed_config
     if unsupported == "disabled":
         config.constraint = None
+    elif unsupported == "unsupported":
+        reload_platform.supports_online_trie_reload = False
     elif unsupported == "npu":
         config.constraint.table.backend.value = "npu"
     else:
@@ -346,6 +389,35 @@ def test_trie_rejects_unsupported_execution_before_worker_rpc(unsupported: str) 
     result = reload_trie(core, "/v2", "v2")
     assert not result["ok"] and result["error_type"] == "invalid"
     assert not core.calls
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize("compatible", [False, True])
+def test_failed_prepublication_keeps_previous_trie(compatible: bool) -> None:
+    old, candidate = _backend(), _backend()
+    if not compatible:
+        candidate.vocab_slice = (0, 8)
+
+    def fail_preparation(table_to_publish: Any) -> None:
+        assert table_to_publish is candidate
+        assert table.version == INITIAL_CONSTRAINT_VERSION
+        assert table.get() is old
+        raise RuntimeError("warmup failed")
+
+    before_publish = Mock(side_effect=fail_preparation)
+    table = VersionedConstraintTable(old, loader=lambda _: candidate, before_publish=before_publish)
+    if compatible:
+        with pytest.raises(RuntimeError, match="warmup failed"):
+            table.reload("candidate", "v2")
+        before_publish.assert_called_once_with(candidate)
+    else:
+        with pytest.raises(ValueError, match="cannot change the model vocabulary projection"):
+            table.reload("candidate", "v2")
+        before_publish.assert_not_called()
+    assert table.version == INITIAL_CONSTRAINT_VERSION
+    assert table.tables == {INITIAL_CONSTRAINT_VERSION: old}
+    candidate.close.assert_called_once()
+    old.close.assert_not_called()
 
 
 @pytest.mark.l1
@@ -360,7 +432,7 @@ def test_versioned_table_lazy_expiry_and_default_access(monkeypatch: pytest.Monk
         old, loader=lambda _: new, retention_seconds=10, before_release=release
     )
     table.reload("new", "v2")
-    assert table.info is new.info
+    assert table.current.info is new.info
     now[0] = 109.0
     assert table.get(INITIAL_CONSTRAINT_VERSION) is old
     now[0] = 110.0
@@ -544,13 +616,19 @@ def test_running_service_cannot_reload_checkpoint() -> None:
 
 
 @pytest.mark.l1
-def test_partial_native_reload_remains_invalid_after_sidecar_restart_and_withdrawal() -> None:
+def test_partial_native_reload_remains_invalid_after_sidecar_restart_and_withdrawal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from pathlib import Path
 
     import torch
     from pydantic import TypeAdapter
-    from vllm.model_executor.model_loader.reload import record_metadata_for_reloading
-    from vllm.v1.worker.gpu_model_runner import GPUModelRunner
+    from vllm import envs
+    from vllm.model_executor.model_loader.reload import (
+        lifecycle,
+        record_metadata_for_reloading,
+    )
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
     from vllm_gr.sidecar import (
         Instance,
@@ -559,6 +637,9 @@ def test_partial_native_reload_remains_invalid_after_sidecar_restart_and_withdra
         UpdateContext,
         UpdateError,
     )
+
+    monkeypatch.setattr(envs, "VLLM_RELOAD_MODE", "layerwise")
+    monkeypatch.setattr(lifecycle, "_weight_update_active", False)
 
     class Model(torch.nn.Module):
         def __init__(self) -> None:
@@ -579,8 +660,13 @@ def test_partial_native_reload_remains_invalid_after_sidecar_restart_and_withdra
         record_metadata_for_reloading(model)
         runner = SimpleNamespace(
             get_model=lambda: model,
-            lora_config=None,
-            model_config=SimpleNamespace(dtype=torch.float32, quantization=None),
+            vllm_config=SimpleNamespace(
+                model_config=SimpleNamespace(dtype=torch.float32, quantization=None),
+                load_config=SimpleNamespace(device=None),
+                device_config=SimpleNamespace(device=torch.device("cpu")),
+                lora_config=None,
+                speculative_config=None,
+            ),
         )
         core = Core()
         native_calls: list[str] = []

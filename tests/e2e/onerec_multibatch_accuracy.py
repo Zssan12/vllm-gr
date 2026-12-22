@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 """Real video accuracy for beam_search, using the system benchmark evaluator.
 
-Run as a module in a fresh process. The runner flag selects ModelRunner;
-both runners use the same public Beam V1 protocol and CUDA constraint table.
+Run as a module in a fresh process. CUDA runs on the native ModelRunner V2;
+the public Beam V1 protocol and CUDA constraint table are unchanged.
 All batch sizes use the same ordered samples, without prompt resizing.
 """
 
@@ -36,10 +36,10 @@ def fingerprint(path: Path | str) -> dict[str, Any]:
 
 
 def run(args: argparse.Namespace) -> int:
-    # Set runner selection before importing vLLM or GR in this process.
+    # Drop the retired runner flag before importing vLLM or GR in this process.
+    os.environ.pop("VLLM_USE_V2_MODEL_RUNNER", None)
     os.environ.update(
         USE_TF="0",
-        VLLM_USE_V2_MODEL_RUNNER=str(int(args.runner == "v2")),
         VLLM_ENABLE_V1_MULTIPROCESSING="1",
         VLLM_WORKER_MULTIPROC_METHOD="spawn",
     )
@@ -64,7 +64,7 @@ def run(args: argparse.Namespace) -> int:
     started = time.perf_counter()
     result: dict[str, Any] = {
         "started_utc": datetime.now(UTC).isoformat(),
-        "runner": args.runner,
+        "runner": "v2",
         "command": sys.argv,
         "status": "preparing",
         "cases": {},
@@ -212,11 +212,14 @@ def run(args: argparse.Namespace) -> int:
         "enable_prefix_caching": True,
         "gpu_memory_utilization": 0.7,
         "enforce_eager": False,
-        "compilation_config": {"cudagraph_capture_sizes": capture_sizes},
+        "compilation_config": {
+            "ir_enable_torch_wrap": False,
+            "cudagraph_capture_sizes": capture_sizes,
+        },
         "worker_extension_cls": "tests.e2e.model_runner_policy_isolation.PolicyWorkerExtension",
     }
     expected_rows, expected_batches = startup_expectations(
-        runner=args.runner,
+        runner="v2",
         config=config,
         max_num_seqs=kwargs["max_num_seqs"],
         enforce_eager=kwargs["enforce_eager"],
@@ -272,18 +275,19 @@ def run(args: argparse.Namespace) -> int:
         value: dict[str, Any] = llm.collective_rpc("policy_snapshot")[0]
         check_idle(value)
         assert value["backend_rows"] == expected_rows
-        if args.runner == "v2":
-            if addresses is None:
-                addresses = value["addresses"]
-            assert value["addresses"] == addresses
-            assert value["counts"].get("capture", 0) == 0
+        if addresses is None:
+            addresses = value["addresses"]
+        assert value["addresses"] == addresses
+        assert value["counts"].get("capture", 0) == 0
         return value
 
     try:
         llm.collective_rpc("policy_observe")
         result["initial"] = snapshot()
         actual_class = result["initial"]["runner_class"]
-        assert (".gpu.model_runner." in actual_class) == (args.runner == "v2"), actual_class
+        assert any(".gpu.model_runner." in cls for cls in result["initial"]["runner_mro"]), (
+            actual_class
+        )
         assert result["initial"]["decode_batches"] == expected_batches
         for b in args.batches:
             assert llm.reset_prefix_cache()
@@ -330,9 +334,7 @@ def run(args: argparse.Namespace) -> int:
                 assert counts["replay"] == 2
                 assert counts["eager"] == 0
                 full = (
-                    counts["prefill_replay"]
-                    if args.runner == "v1"
-                    else after["graphs"]["prefill_graph_full_dispatches"]
+                    after["graphs"]["prefill_graph_full_dispatches"]
                     - before["graphs"]["prefill_graph_full_dispatches"]
                 )
                 batch_records.append(
@@ -347,7 +349,7 @@ def run(args: argparse.Namespace) -> int:
                 )
                 before = after
                 if (offset + b) % 20 == 0 or offset + b == len(samples):
-                    print(f"{args.runner} B={b}: {offset + b}/{len(samples)} samples", flush=True)
+                    print(f"v2 B={b}: {offset + b}/{len(samples)} samples", flush=True)
             save(out / f"b{b}_outputs.json", rows)
             save(out / f"b{b}_batches.json", batch_records)
             evaluator = task.evaluator_class(
@@ -414,7 +416,7 @@ def run(args: argparse.Namespace) -> int:
             print(
                 json.dumps(
                     {
-                        "runner": args.runner,
+                        "runner": "v2",
                         "batch": b,
                         **case["business_gates"],
                         "vs_b1": case.get("vs_b1"),
@@ -437,7 +439,6 @@ def run(args: argparse.Namespace) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--runner", choices=("v1", "v2"), default="v2")
     parser.add_argument("--batches", type=int, nargs="+", choices=(1, 2, 4), default=[1, 2, 4])
     parser.add_argument(
         "--model",

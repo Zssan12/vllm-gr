@@ -19,13 +19,13 @@ settings and supported combinations, see
 
 ### Prefill execution
 
-- [CUDA Prefill graph capture](feature/cuda_prefill_graph.md) covers token buckets in both model runners, padded replay and the fresh-prompt requirement for dense attention.
+- [CUDA Prefill graph capture](feature/cuda_prefill_graph.md) covers token buckets, padded replay and the fresh-prompt requirement for dense attention.
 - [Ascend BSND Prefill graphs](feature/npu_prefill_bsnd.md) describes how complete prompts fit into fixed per-request regions and when the worker falls back.
 
 ### Decode attention
 
 - [CUDA Beam Decode attention](feature/cuda_decode_attention.md) follows the shared prompt pages and per-beam suffix KV through attention and the final merge.
-- [Ascend Beam Decode execution](feature/npu_decode_execution.md) covers xllm and cascade selection, parent KV reordering and caller-owned XAttention output.
+- [Ascend Beam Decode execution](feature/npu_decode_execution.md) covers xLLM XAttention, parent KV reordering and output ownership.
 
 ### Online updates
 
@@ -35,15 +35,16 @@ settings and supported combinations, see
 
 | Component | Responsibility |
 | --- | --- |
-| [Persistent GPU Beam state](module/beam_state.md) | Candidate history, completion records and buffer lifetime |
+| [Beam state](module/beam_state.md) | CUDA and Ascend NPU candidate state, parent history and buffer lifetime |
 | [Constraint tables](module/constraint_tables.md) | Catalog layout and per-prompt Trie routing |
 | [CUDA ModelRunner V2](module/model_runner_v2.md) | Native request integration, graph ownership and cleanup |
-| [Platform backend](module/platform_backend.md) | Provider discovery, activation and dispatch boundaries |
-| [Runtime patches](module/runtime_patches.md) | Upstream assumptions and the reason for each hook in the [patch inventory](patch_inventory.yaml) |
+| [GR platform integration](module/platform_backend.md) | Independent platform discovery, Worker and ModelRunner construction, and device-specific operations |
+| [Runtime patches](runtime_patch_inventory.md#activation-and-maintenance) | Patch activation, process ownership and maintenance |
 
-The [runtime patch inventory](runtime_patch_inventory.md) is the checked index
-of active patch IDs, scope and backend ownership. It is linked here but kept
-out of the site navigation because the contract test reads it as data.
+The [runtime patch inventory](runtime_patch_inventory.md) pairs each hook's
+rationale with the checked patch ID, scope and backend ownership. The
+[machine inventory](patch_inventory.yaml) records native targets, activation
+conditions and validation coverage.
 
 ## Diagram conventions
 

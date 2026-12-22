@@ -2,28 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 """ModelRunner V2 GPU wrappers for beam_search (persistent GR stage path).
 
-The V2 runner (``vllm.v1.worker.gpu.model_runner.GPUModelRunner``) replaces the
-V1 ``_prepare_inputs``/``_bookkeeping_sync``/``_sample`` trio with
-``prepare_inputs``/``sample``/``sample_tokens`` and a mutable ``InputBatch``
-dataclass.  Under V2 the beam surface is the beam_search persistent GR
-stage path; the LEGACY ``beam_data`` frame stack has
-been removed, so this module installs only the slim hook set:
-
-- ``execute_model``: the local slim wrapper (retirement/stage dispatch and
-  legacy beam_data rejection), preserving ordinary native execution.
-- ``sample_tokens``: stage bypass (``stage_runner.pending`` → the stage
-  runner's own constraint sampling); ordinary frames fall through to the
-  native sampler.
-- ``prepare_inputs``: guarded single- and multi-request GR Prefill specialization;
-  unsupported inputs fall through to the native V2 InputBatch builder.
-- ``add_requests``: guarded GR Prefill registration without unused native
-  sampler initialization/refresh; other dispatches retain native behavior.
-- ``load_model``/``shutdown``: canonical Constraint Backend + shared CUDA
-  postprocess workspace wiring.
-
-This module owns graph patch installation and native Prefill profiling/capture
-orchestration. V2 resource support owns multi-batch Decode capture; the native
-Prefill graph manager retains FULL/PIECEWISE planning and replay.
+GR specializes execution, sampling and capture. Request registration and input
+preparation use the native ModelRunner V2. Ordinary generate dispatches and
+sampling also stay on the native path.
 """
 
 from __future__ import annotations
@@ -31,38 +12,19 @@ from __future__ import annotations
 import gc
 from collections.abc import Callable
 from functools import wraps
-from typing import Any, cast
+from typing import Any
 
 import torch
 from vllm.logger import init_logger
 
-from vllm_gr.v1.beam.batch_contracts import SUPPORTED_BEAM_BATCH_SIZES
 from vllm_gr.v1.worker import gr_execution, gr_gc
-from vllm_gr.v1.worker.cuda.gpu_postprocess_workspace import (
-    _BEAM_POSTPROCESS_LOAD_PATCH_MARKER,
-    make_load_model_with_beam_postprocess_workspace,
-)
-from vllm_gr.v1.worker.cuda.runner_installer import V2_RUNNER
 from vllm_gr.v1.worker.cuda.v2 import gpu_model_runner_v2_resources as v2_resources
-from vllm_gr.v1.worker.cuda.v2.gpu_prefill_v2 import (
-    try_add_gr_prefill_requests,
-    try_prepare_gr_prefill_inputs_v2,
-)
 from vllm_gr.v1.worker.gr_context import (
     _get_gr_config,
 )
 from vllm_gr.v1.worker.model_runner_contracts import (
-    _CONSTRAINT_LOAD_PATCH_MARKER,
-    _CONSTRAINT_SHUTDOWN_PATCH_MARKER,
     _WORKER_EXECUTE_PATCH_MARKER,
-    _WORKER_V2_ADD_REQUESTS_PATCH_MARKER,
-    _WORKER_V2_PREPARE_PATCH_MARKER,
     _WORKER_V2_SAMPLE_TOKENS_PATCH_MARKER,
-    is_worker_runner_v2_patched,
-)
-from vllm_gr.v1.worker.model_runner_patch import (
-    make_load_model_with_constraint_backend,
-    make_shutdown_with_constraint_backend,
 )
 
 logger = init_logger(__name__)
@@ -72,30 +34,47 @@ _WORKER_V2_KV_PATCH_MARKER = "_vllm_gr_beam_kv_v2_patch"
 _WORKER_V2_PROFILE_PATCH_MARKER = "_vllm_gr_beam_profile_v2_patch"
 
 
+def configure_vocab_slice(runner: Any, backend: Any) -> None:
+    """Bind processors on model load only. Reload candidates cannot mutate live weights."""
+    from vllm.model_executor.layers.logits_processor import LogitsProcessor
+
+    from vllm_gr.v1.worker.model_runner_patch import _runner_vocab_size
+
+    parallel = getattr(runner.vllm_config, "parallel_config", None)
+    if getattr(parallel, "tensor_parallel_size", 1) != 1:
+        # Preserve the full-logits collective on every rank, including reloads.
+        backend.disable_vocab_slice()
+    if getattr(runner, "constraint_backend", None) is not None:
+        return
+    window = backend.vocab_slice
+    if window == (0, _runner_vocab_size(runner)):
+        window = None
+    processors = tuple(m for m in runner.model.modules() if isinstance(m, LogitsProcessor))
+    runner._gr_vocab_slice_processors = processors
+    for processor in processors:
+        processor._gr_vocab_slice = window
+
+
+def prewarm_replacement(runner: Any, candidate: Any) -> None:
+    from vllm_gr.config import GRConfig, resolve_candidate_width
+    from vllm_gr.v1.worker.cuda.streaming_constrained_head import (
+        prewarm_streaming_constrained_head,
+    )
+
+    config = GRConfig.from_vllm_config(runner.vllm_config)
+    if config.beam_max_width is not None:
+        prewarm_streaming_constrained_head(runner, candidate, resolve_candidate_width(config))
+
+
 def _warmup_constraint_backend(runner: Any, backend: Any) -> None:
     from vllm_gr.config import ConstraintBackendKind
 
     if backend.info.backend is ConstraintBackendKind.CUDA:
+        configure_vocab_slice(runner, backend)
         backend.warmup_stage_topk(runner.model_config.dtype)
         head_dtype = getattr(runner.model_config, "head_dtype", None)
         if head_dtype is not None and head_dtype != runner.model_config.dtype:
             backend.warmup_stage_topk(head_dtype)
-
-
-def discover_worker_runners() -> tuple[tuple[str, type[Any]], ...]:
-    """Discover the upstream V2 GPU ModelRunner without importing NPU runtime."""
-    try:
-        from vllm.v1.worker.gpu.model_runner import GPUModelRunner as GPUModelRunnerV2
-    except ImportError as exc:
-        logger.warning(
-            "Failed to import vllm.v1.worker.gpu.model_runner.GPUModelRunner; "
-            "skipping vllm-gr V2 beam-search runner patches for this attempt. "
-            "ImportError: %s",
-            exc,
-        )
-        logger.debug("GPUModelRunnerV2 import traceback", exc_info=True)
-        return ()
-    return (("GPUModelRunnerV2", GPUModelRunnerV2),)
 
 
 def make_patched_execute_model_v2(
@@ -110,16 +89,14 @@ def make_patched_execute_model_v2(
 
     - dispatches retirement and stage control frames (shared helpers);
     - FAILS FAST on a ``beam_data`` frame — the historical alternative was a
-      silent wrong-beam-results mode when the V1/V2 flag resolved differently
-      than the patch layer assumed (ISSUES §1.1); a loud error names both
-      remediations (configure gr.beam_width, or unset the V2 flag);
+      silent wrong-beam-results mode when the retired V1/V2 flag resolved
+      differently than the patch layer assumed (ISSUES §1.1); a loud error
+      names the remediation (configure gr.beam_width);
 
     Everything else is the untouched native ``execute_model``.
     """
     if getattr(_orig_execute_model, _WORKER_EXECUTE_PATCH_MARKER, False):
         return _orig_execute_model
-
-    from vllm_gr.v1.worker.cuda.v2.gpu_beam_stage_runner_v2 import CudaStageHooksV2
 
     @wraps(_orig_execute_model)
     def _patched_execute_model_step_v2(
@@ -134,7 +111,6 @@ def make_patched_execute_model_v2(
             scheduler_output,
             _orig_execute_model,
             *args,
-            hooks_type=CudaStageHooksV2,
             **kwargs,
         )
         if stage is not gr_execution._NOT_A_STAGE_FRAME:
@@ -143,9 +119,13 @@ def make_patched_execute_model_v2(
         if getattr(scheduler_output, "beam_data", {}):
             raise ValueError(
                 "legacy beam_data frames are not supported under ModelRunnerV2; "
-                "configure gr.beam_width or unset VLLM_USE_V2_MODEL_RUNNER"
+                "configure gr.beam_width and submit through beam_search()"
             )
 
+        finished = getattr(scheduler_output, "finished_req_ids", ())
+        if finished:
+            if getattr(self, "_gr_ready", False):
+                self.cancel_finished_gr(finished)
         return _orig_execute_model(self, scheduler_output, *args, **kwargs)
 
     @wraps(_orig_execute_model)
@@ -186,45 +166,6 @@ def make_patched_sample_tokens_v2(
 
     setattr(patched_sample_tokens, _WORKER_V2_SAMPLE_TOKENS_PATCH_MARKER, True)
     return patched_sample_tokens
-
-
-def make_patched_prepare_inputs_v2(
-    _orig_prepare_inputs: Callable[..., Any],
-) -> Callable[..., Any]:
-    """Preserve native V2 input preparation outside the supported GR Prefill."""
-    if getattr(_orig_prepare_inputs, _WORKER_V2_PREPARE_PATCH_MARKER, False):
-        return _orig_prepare_inputs
-
-    @wraps(_orig_prepare_inputs)
-    def patched_prepare_inputs(
-        self: Any, scheduler_output: Any, batch_req_state: Any, batch_desc: Any
-    ) -> Any:
-        batch = try_prepare_gr_prefill_inputs_v2(
-            self, scheduler_output, batch_req_state, batch_desc
-        )
-        if batch is not None:
-            return batch
-        return _orig_prepare_inputs(self, scheduler_output, batch_req_state, batch_desc)
-
-    setattr(patched_prepare_inputs, _WORKER_V2_PREPARE_PATCH_MARKER, True)
-    return patched_prepare_inputs
-
-
-def make_patched_add_requests_v2(
-    _orig_add_requests: Callable[..., Any],
-) -> Callable[..., Any]:
-    """Keep native registration outside an admitted, supported GR Prefill."""
-    if getattr(_orig_add_requests, _WORKER_V2_ADD_REQUESTS_PATCH_MARKER, False):
-        return _orig_add_requests
-
-    @wraps(_orig_add_requests)
-    def patched_add_requests(self: Any, scheduler_output: Any) -> Any:
-        if try_add_gr_prefill_requests(self, scheduler_output):
-            return None
-        return _orig_add_requests(self, scheduler_output)
-
-    setattr(patched_add_requests, _WORKER_V2_ADD_REQUESTS_PATCH_MARKER, True)
-    return patched_add_requests
 
 
 def make_patched_initialize_kv_cache_v2(original: Any) -> Any:
@@ -307,16 +248,7 @@ def make_patched_capture_model_v2(_orig_capture_model: Any) -> Any:
             res = _orig_capture_model(self, *args, **kwargs)
 
             before_decode = torch.accelerator.get_memory_info()[0]
-            from vllm.compilation import monitor
-
-            capturing_enabled = monitor.cudagraph_capturing_enabled
-            try:
-                v2_resources.capture_multibatch_forward(self)
-            finally:
-                # Beam's local capture closes its window. Profiling runs
-                # inside native startup, which still needs to capture later.
-                if profile_only:
-                    monitor.set_cudagraph_capturing_enabled(capturing_enabled)
+            self.capture_gr_startup(True, profile_only=profile_only)
             decode_bytes = before_decode - torch.accelerator.get_memory_info()[0]
             res += decode_bytes
             logger.info(
@@ -344,102 +276,3 @@ def make_patched_capture_model_v2(_orig_capture_model: Any) -> Any:
 
     setattr(patched_capture_model, _WORKER_V2_GRAPH_PATCH_MARKER, True)
     return patched_capture_model
-
-
-def _apply_v2_runner_patches() -> None:
-    """Install grouped-Beam hooks on the V2 GPU ModelRunner class.
-
-    Idempotent: every wrapper is marker-guarded and the whole runner is skipped
-    once ``is_worker_runner_v2_patched`` reports success.  The postprocess
-    workspace load wrapper is applied first and the canonical Constraint
-    Backend load wrapper last, so the final ``load_model`` carries the
-    constraint marker that the V2 validation gate checks.
-    """
-    from vllm_gr.v1.worker.runner_binding import bind_after_model_load
-    from vllm_gr.v1.worker.runner_lifecycle import install_runner_lifecycle
-
-    for runner_name, runner_type in discover_worker_runners():
-        runner_class = cast(Any, runner_type)
-        if is_worker_runner_v2_patched(runner_class):
-            install_runner_lifecycle(runner_class, V2_RUNNER, prepare="prepare_inputs")
-            continue
-        load_model = getattr(runner_class, "load_model", None)
-        if callable(load_model) and not getattr(
-            load_model, _BEAM_POSTPROCESS_LOAD_PATCH_MARKER, False
-        ):
-            runner_class.load_model = make_load_model_with_beam_postprocess_workspace(load_model)
-
-        load_model = getattr(runner_class, "load_model", None)
-        if callable(load_model) and not getattr(load_model, _CONSTRAINT_LOAD_PATCH_MARKER, False):
-            runner_class.load_model = make_load_model_with_constraint_backend(
-                load_model,
-                max_batch=max(SUPPORTED_BEAM_BATCH_SIZES),
-                prepare_backend=_warmup_constraint_backend,
-            )
-
-        shutdown = getattr(runner_class, "shutdown", None)
-        if not getattr(shutdown, _CONSTRAINT_SHUTDOWN_PATCH_MARKER, False):
-            runner_class.shutdown = make_shutdown_with_constraint_backend(
-                shutdown if callable(shutdown) else None,
-                close_runtime=v2_resources.close_v2_runtime,
-            )
-
-        runner_class.execute_model = make_patched_execute_model_v2(runner_class.execute_model)
-        runner_class.sample_tokens = make_patched_sample_tokens_v2(runner_class.sample_tokens)
-        runner_class.prepare_inputs = make_patched_prepare_inputs_v2(runner_class.prepare_inputs)
-        runner_class.add_requests = make_patched_add_requests_v2(runner_class.add_requests)
-
-        # Native Prefill plan capture + async-forward decode graph capture.
-        # These optional graph hooks are NOT part of
-        # is_worker_runner_v2_patched's required set.
-        capture_model = getattr(runner_class, "capture_model", None)
-        if callable(capture_model):
-            runner_class.capture_model = make_patched_capture_model_v2(capture_model)
-
-        initialize_kv_cache = getattr(runner_class, "initialize_kv_cache", None)
-        if callable(initialize_kv_cache):
-            runner_class.initialize_kv_cache = make_patched_initialize_kv_cache_v2(
-                initialize_kv_cache
-            )
-        profile_cudagraph_memory = getattr(runner_class, "profile_cudagraph_memory", None)
-        if callable(profile_cudagraph_memory):
-            runner_class.profile_cudagraph_memory = make_patched_profile_cudagraph_memory_v2(
-                profile_cudagraph_memory
-            )
-
-        runner_class.load_model = bind_after_model_load(
-            runner_class.load_model, close_runtime=v2_resources.close_v2_runtime
-        )
-        install_runner_lifecycle(runner_class, V2_RUNNER, prepare="prepare_inputs")
-        logger.info("%s V2 hooks patched successfully.", runner_name)
-
-
-def install() -> None:
-    """Install shared CUDA Worker utilities before patching the V2 runner."""
-    from vllm_gr.v1.worker.cuda.runner_installer import install_worker_hooks
-
-    install_worker_hooks()
-    _apply_v2_runner_patches()
-
-
-def is_patched(runner_class: type) -> bool:
-    from vllm_gr.v1.worker.runner_lifecycle import has_runner_lifecycle
-
-    return is_worker_runner_v2_patched(runner_class) and has_runner_lifecycle(
-        runner_class, V2_RUNNER
-    )
-
-
-__all__ = [
-    "_apply_v2_runner_patches",
-    "install",
-    "is_patched",
-    "discover_worker_runners",
-    "make_patched_execute_model_v2",
-    "make_patched_add_requests_v2",
-    "make_patched_capture_model_v2",
-    "make_patched_initialize_kv_cache_v2",
-    "make_patched_profile_cudagraph_memory_v2",
-    "make_patched_prepare_inputs_v2",
-    "make_patched_sample_tokens_v2",
-]

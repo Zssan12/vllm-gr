@@ -6,9 +6,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from vllm.logger import init_logger
-from vllm.platforms import current_platform
-
+from vllm_gr.platforms import get_current_gr_platform
 from vllm_gr.v1.worker.prefill_graph_common import (
     DEFAULT_PREFILL_BUCKETS,
     NPU_DEFAULT_PREFILL_BUCKETS,
@@ -20,8 +18,6 @@ from vllm_gr.v1.worker.prefill_graph_common import (
     is_prefill_phase_batch,
 )
 
-logger = init_logger(__name__)
-
 __all__ = [
     "DEFAULT_PREFILL_BUCKETS",
     "NPU_DEFAULT_PREFILL_BUCKETS",
@@ -29,7 +25,7 @@ __all__ = [
     "BasePrefillGraphRunner",
     "BeamPrefillGraphRunner",
     "PrefillBucketBuffers",
-    "get_active_prefill_graph_runner_class",
+    "get_active_v1_prefill_graph_runner_cls",
     "get_default_buckets",
     "get_prefill_graph_runner",
     "is_prefill_graph_enabled",
@@ -37,18 +33,9 @@ __all__ = [
 ]
 
 
-def get_active_prefill_graph_runner_class() -> type[BasePrefillGraphRunner]:
-    """Returns the platform-specific prefill graph runner class."""
-    if f"{current_platform.device_type}".lower() == "npu":
-        from vllm_gr.v1.worker.npu.npu_prefill_graph_runner import NPUPrefillGraphRunner
-
-        return NPUPrefillGraphRunner
-    else:
-        from vllm_gr.v1.worker.cuda.v1.gpu_prefill_graph_runner import (
-            GPUPrefillGraphRunner,
-        )
-
-        return GPUPrefillGraphRunner
+def get_active_v1_prefill_graph_runner_cls() -> type[BasePrefillGraphRunner]:
+    """Return the V1 prefill graph implementation of the selected GR platform."""
+    return get_current_gr_platform().get_v1_prefill_graph_runner_cls()
 
 
 def BeamPrefillGraphRunner(
@@ -57,7 +44,7 @@ def BeamPrefillGraphRunner(
     **kwargs: Any,
 ) -> BasePrefillGraphRunner:
     """Factory function returning the active platform's prefill graph runner."""
-    runner_cls = get_active_prefill_graph_runner_class()
+    runner_cls = get_active_v1_prefill_graph_runner_cls()
     instance: BasePrefillGraphRunner = runner_cls(
         model_runner=model_runner,
         buckets=buckets,

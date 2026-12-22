@@ -9,10 +9,10 @@ so expanding storage capacity does not implicitly enable concurrent scratch use.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, replace
 from threading import Condition, Lock
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 from torch.cuda.streams import Event as CUDAEvent
@@ -27,7 +27,12 @@ from vllm_gr.config.models import (
 )
 from vllm_gr.constraints.backend import ConstraintMetadata
 from vllm_gr.constraints.cuda_backend import CUDAConstraintBackend
+from vllm_gr.constraints.versioned_table import (
+    VersionedConstraintTable,
+    current_backend,
+)
 from vllm_gr.ops.cuda.unconstrained_topk_mcap import (
+    FLASH_WIDE_MIN_ROWS,
     LOCAL_TILE_SIZE,
 )
 from vllm_gr.ops.cuda.unconstrained_topk_mcap import (
@@ -85,6 +90,18 @@ from vllm_gr.v1.worker.cuda.gr_inputs import (
     PreparedGRInputs,
     bind_device_inputs,
 )
+from vllm_gr.v1.worker.cuda.head_projection import (
+    SLICE_AUTO,
+    ProjectionSliceWorkspace,
+    head_slice_order,
+    head_slice_plan,
+    project_slices,
+    projection_accepts,
+    unconstrained_head_weight,
+    worker_slice_workspace,
+)
+from vllm_gr.v1.worker.outputs import GRModelRunnerOutput
+from vllm_gr.v1.worker.sliced_logits_patch import gr_vocab_slice
 
 METADATA_ABI = 1
 _UNCONSTRAINED_HEAD_LAYOUT_LOCK = Lock()
@@ -140,6 +157,9 @@ class AsyncGPUBeamOutput(AsyncModelRunnerOutput):  # type: ignore[misc]
         self._output: ModelRunnerOutput | None = None
         self._lock = Lock()
 
+    def get_kv_connector_output(self) -> None:
+        return None
+
     def get_output(self) -> ModelRunnerOutput:
         with self._lock:
             if self._output is not None:
@@ -174,7 +194,6 @@ class AsyncGPUBeamOutput(AsyncModelRunnerOutput):  # type: ignore[misc]
             return self._output
 
     def _conversion_failure(self, error: Exception) -> ModelRunnerOutput:
-        out = ModelRunnerOutput(req_ids=[], req_id_to_index={}, sampled_token_ids=[])
         results = {}
         for entry in self.execution.entries:
             m = entry.metadata
@@ -195,9 +214,8 @@ class AsyncGPUBeamOutput(AsyncModelRunnerOutput):  # type: ignore[misc]
                 terminal,
                 owner_generation=m.owner_generation,
             )
-        out.req_ids = [binding.native_request_id for binding in self.owner.bindings]
-        out.req_id_to_index = {request_id: i for i, request_id in enumerate(out.req_ids)}
-        out.sampled_token_ids = [[] for _ in out.req_ids]
+        req_ids = [binding.native_request_id for binding in self.owner.bindings]
+        out = GRModelRunnerOutput(req_ids=req_ids, sampled_token_ids=[[] for _ in req_ids])
         setattr(out, GR_WORKER_RESULT_ATTR, results)
         return out
 
@@ -250,9 +268,8 @@ class AsyncGPUBeamOutput(AsyncModelRunnerOutput):  # type: ignore[misc]
             )
         req_ids = [binding.native_request_id for binding in self.owner.bindings]
         sampled = [([0] if produced else []) for _ in req_ids]
-        out = ModelRunnerOutput(
+        out = GRModelRunnerOutput(
             req_ids=req_ids,
-            req_id_to_index={r: i for i, r in enumerate(req_ids)},
             sampled_token_ids=sampled,
         )
         setattr(out, GR_WORKER_RESULT_ATTR, results)
@@ -286,48 +303,11 @@ def should_replay_decode_graph(
 def _get_unconstrained_head_layout(
     worker: Any,
 ) -> tuple[torch.Tensor, torch.Event] | None:
-    """Cache a read-only, vocabulary-contiguous Qwen3 head for Decode."""
-    settings = deployment_for(getattr(worker, "vllm_config", None))
-    if settings.unconstrained_head_layout != "transposed":
+    """Cache a read-only, vocabulary-contiguous head for Decode."""
+    weight = unconstrained_head_weight(worker)
+    if weight is None:
         return None
-    if (
-        worker.parallel_config.tensor_parallel_size != 1
-        or worker.parallel_config.pipeline_parallel_size != 1
-        or getattr(worker, "lora_config", None) is not None
-        or getattr(worker.model_config, "quantization", None) is not None
-        or getattr(worker.model_config.hf_config, "architectures", None) != ["Qwen3ForCausalLM"]
-    ):
-        return None
-    from vllm import envs
-    from vllm.model_executor.layers.logits_processor import LogitsProcessor
-    from vllm.model_executor.layers.vocab_parallel_embedding import (
-        UnquantizedEmbeddingMethod,
-        VocabParallelEmbedding,
-    )
-
-    model = worker.model
-    head = getattr(model, "lm_head", None)
-    processor = getattr(model, "logits_processor", None)
-    if (
-        envs.VLLM_BATCH_INVARIANT
-        or not isinstance(head, VocabParallelEmbedding)
-        or type(getattr(head, "quant_method", None)) is not UnquantizedEmbeddingMethod
-        or type(processor) is not LogitsProcessor
-        or processor.logits_as_input
-        or processor.soft_cap is not None
-        or processor.scale != 1.0
-        or getattr(head, "bias", None) is not None
-    ):
-        return None
-    weight = head.weight
-    if (
-        not weight.is_cuda
-        or not weight.is_contiguous()
-        or weight.ndim != 2
-        or weight.dtype not in (torch.bfloat16, torch.float16)
-        or weight.shape[0] != processor.org_vocab_size
-    ):
-        return None
+    head = worker.model.lm_head
     # Weight-only reload preserves shape/dtype. Refresh the head-owned cache in
     # the post-load hooks installed at model load instead of a tensor-version key:
     # existing stage runners retain this storage and must see the new weights.
@@ -344,54 +324,6 @@ def _get_unconstrained_head_layout(
         return transposed, ready
 
 
-# ``gr.head_slice`` values: 0 disables slicing, -1 decides per stage.
-SLICE_AUTO = -1
-# Measured on L20 (V=176,256, K=256): blocks narrower than this only add
-# launches, and wider than ``HEAD_SLICE_MAX_COLS`` only add memory.
-HEAD_SLICE_MIN_COLS = 16384
-HEAD_SLICE_MAX_COLS = 32768
-
-
-def head_slice_plan(
-    rows: int,
-    vocab_size: int,
-    itemsize: int,
-    cols: int,
-    min_rows: int,
-    max_bytes: int,
-) -> tuple[bool, int]:
-    """Return ``(use_slicing, cols)`` for one selection of ``rows`` rows.
-
-    Slicing removes the ``rows x vocab`` logits round trip but pays a fixed
-    per-block cost of roughly 90 us ``vocab / cols`` times, so it only pays for
-    wide selections: 1.22x at rows=1024 and 0.95-0.99x at rows=192..768 for
-    V=176,256 / K=256 / bf16 on L20.  ``cols=SLICE_AUTO`` derives the width from
-    the vocabulary and gates on ``min_rows``; an explicit width forces slicing
-    for a manual A/B.  ``max_bytes`` shrinks the block down to
-    ``HEAD_SLICE_MIN_COLS`` and no further.
-    """
-
-    if cols == 0 or rows <= 0 or vocab_size <= 0:
-        return False, 0
-    forced = cols != SLICE_AUTO
-    if cols == SLICE_AUTO:
-        cols = -(-(vocab_size // 6) // LOCAL_TILE_SIZE) * LOCAL_TILE_SIZE
-    cols = min(
-        max(cols - cols % LOCAL_TILE_SIZE, HEAD_SLICE_MIN_COLS),
-        HEAD_SLICE_MAX_COLS,
-        vocab_size,
-    )
-    if cols >= vocab_size:
-        # A single block would only add launches to the monolithic path.
-        return False, 0
-    while max_bytes > 0 and cols > HEAD_SLICE_MIN_COLS and rows * cols * itemsize > max_bytes:
-        # The caller addresses blocks by tile, so a reduced width must remain a
-        # whole number of tiles; never shrink below the measured minimum.
-        cols = max(cols // 2, HEAD_SLICE_MIN_COLS)
-    cols -= cols % LOCAL_TILE_SIZE
-    return forced or rows >= min_rows, cols
-
-
 class _HeadLogits:
     """LM-head logits buffers, allocated only for the mode in use.
 
@@ -403,17 +335,42 @@ class _HeadLogits:
         self,
         layout: tuple[torch.Tensor, torch.Event] | None,
         device: torch.device,
+        workspace: ProjectionSliceWorkspace | None = None,
+        *,
+        wide_logits: torch.Tensor | None = None,
     ) -> None:
         self._layout = layout
+        self._wide_logits = wide_logits
         self._device = device
+        self._workspace = workspace if workspace is not None else ProjectionSliceWorkspace(device)
         self.full: torch.Tensor | None = None
-        self.slice: torch.Tensor | None = None
+
+    @property
+    def slice(self) -> torch.Tensor | None:
+        return self._workspace.tile
+
+    def can_project_wide(self, rows: int) -> bool:
+        shared = self._wide_logits
+        return (
+            shared is not None
+            and self._layout is not None
+            and FLASH_WIDE_MIN_ROWS <= rows <= shared.shape[0]
+            and shared.shape[1] == self._layout[0].shape[1]
+            and shared.dtype == self._layout[0].dtype
+            and shared.device == self._device
+        )
 
     def full_buffer(self, rows: int) -> torch.Tensor | None:
         """``[rows, vocab]`` logits for the monolithic path."""
 
         if self._layout is None or rows <= 0:
             return None
+        if self._wide_logits is not None and self.can_project_wide(rows):
+            # The exclusive Decode owner consumes the projection on the same
+            # stream. Each stats CTA sanitizes only the tile it just loaded.
+            # No other reader needs the raw logits after Top-K.
+            self.release_full()
+            return self._wide_logits[:rows]
         if self.full is None or self.full.shape[0] < rows:
             self.full = torch.empty(
                 (rows, self._layout[0].shape[1]),
@@ -427,9 +384,7 @@ class _HeadLogits:
 
         if self._layout is None or rows <= 0 or cols <= 0:
             return None
-        if self.slice is None or self.slice.shape[0] < rows or self.slice.shape[1] != cols:
-            self.slice = torch.empty((rows, cols), dtype=self._layout[0].dtype, device=self._device)
-        return self.slice[:rows]
+        return self._workspace.acquire_tile(rows, cols, self._layout[0].dtype)
 
     def release_full(self) -> None:
         """Drop the monolithic logits buffer after its last reader."""
@@ -437,7 +392,13 @@ class _HeadLogits:
 
     def release_slice(self) -> None:
         """Drop the slice logits buffer after its last reader."""
-        self.slice = None
+        self._workspace.release()
+
+
+if TYPE_CHECKING:
+    from vllm_gr.v1.worker.cuda.streaming_constrained_head import (
+        StreamingConstrainedHead,
+    )
 
 
 def _stage_hidden(owner: GPUBeamStageRunner, hidden: torch.Tensor) -> torch.Tensor:
@@ -468,10 +429,14 @@ def _stage_hidden(owner: GPUBeamStageRunner, hidden: torch.Tensor) -> torch.Tens
 def _hidden_logits(owner: GPUBeamStageRunner, hidden: torch.Tensor) -> torch.Tensor | None:
     """Turn Decode hidden states into logits, or publish them for slicing."""
 
+    if getattr(owner, "backend", None) is not None and owner._streaming_head_for(hidden):
+        owner.hidden = _stage_hidden(owner, hidden)
+        return None
     if owner._head_slice_request:
         # The row count decides whether slicing pays for this stage.
         cols = owner.head_slice_cols(hidden.shape[0])
-        if cols:
+        layout = getattr(owner, "_head_layout", None)
+        if cols and (layout is None or projection_accepts(hidden, layout[0])):
             # A mixed ``auto`` session must not keep the full-vocabulary buffer
             # alive beside the slice buffer.  The previous stage's ``sample``
             # already consumed it, and no logits buffer is graph-captured.
@@ -494,7 +459,7 @@ class GPUBeamStageRunner:
         worker: Any,
         beam: BeamBatchSearchRunner,
         bindings: tuple[BeamRequestBinding, ...],
-        backend: CUDAConstraintBackend | None,
+        backend: CUDAConstraintBackend | VersionedConstraintTable | None,
         hooks: CudaStageHooks,
         trie_ids: tuple[int, ...] | None = None,
     ):
@@ -564,6 +529,7 @@ class GPUBeamStageRunner:
         host = getattr(worker, "vllm_config", None)
         self.gr_settings = deployment_for(host)
         self._unit_temperature = True
+        self._flash_temperature_ok = True
         self.explicit_fa_version = configured_fa_version(host)
         settings = self.gr_settings
         slice_request = 0
@@ -581,7 +547,16 @@ class GPUBeamStageRunner:
         # full and slice allocations at a time.
         self.hidden: torch.Tensor | None = None
         self._hidden_staging: torch.Tensor | None = None
-        self._head_buffers = _HeadLogits(self._head_layout, beam.state.device)
+        self._head_buffers = _HeadLogits(
+            self._head_layout,
+            beam.state.device,
+            worker_slice_workspace(worker, beam.state.device),
+            wide_logits=(
+                beam.workspace.flash_logits
+                if slice_request == SLICE_AUTO and settings.topk_select == "flash_wide"
+                else None
+            ),
+        )
         self._head_slice_request = slice_request if self._head_layout is not None else 0
         self._head_slice_min_rows = settings.head_slice_min_rows
         self._head_slice_max_bytes = int(settings.head_slice_max_mb * 2**20)
@@ -607,9 +582,32 @@ class GPUBeamStageRunner:
         context._gr_execution_owner = self
         beam.workspace.execution_owner = self
 
+    def _streaming_head_for(self, hidden: torch.Tensor) -> StreamingConstrainedHead | None:
+        if (
+            not self.gr_settings.head_slice
+            or self.backend is None
+            or self.dynamic is not None
+            or not hidden.is_contiguous()
+        ):
+            return None
+        table = current_backend(self.backend)
+        from vllm_gr.v1.worker.cuda.streaming_constrained_head import (
+            StreamingConstrainedHead,
+        )
+
+        # The plan has no persistent ownership of the current table. Scratch
+        # is borrowed only in sample(), outside the native Forward graph.
+        head = StreamingConstrainedHead.for_worker(
+            self.worker, table, hidden.shape[0], self.beam.workspace.key.top_k
+        )
+        return head if head is not None and head.supports(hidden) else None
+
     def configure_trie_ids(self, trie_ids: tuple[int, ...] | None) -> None:
         """Keep per-width request-major selectors stable across adapter reuse."""
-        if self.backend is None or self.backend.info.table_metadata.trie_count == 1:
+        if (
+            self.backend is None
+            or current_backend(self.backend).info.table_metadata.trie_count == 1
+        ):
             return
         if trie_ids is None or len(trie_ids) != len(self.bindings):
             raise ValueError("multi-trie execution requires one trie_id per request")
@@ -629,7 +627,7 @@ class GPUBeamStageRunner:
             raise RuntimeError("GR session is closed")
         if (
             self.backend is not None
-            and not self.backend.is_ready
+            and not current_backend(self.backend).is_ready
             or self.beam.workspace.execution_owner is not self
             or self.beam.session.context._gr_execution_owner is not self
         ):
@@ -693,16 +691,18 @@ class GPUBeamStageRunner:
 
     def prepare_cpu(self, m: GRStageMetadata, slot: int) -> PreparedGRInputs:
         worker = self.worker
-        if self.dynamic is not None:
-            self.dynamic.activate(BeamBatchExecutionView.from_stage_metadata(m).input_width)
         groups = worker.kv_cache_config.kv_cache_groups
         if len(groups) != 1:
             raise RuntimeError("Asynchronous scheduling requires one uniform KV cache group")
+        if self.dynamic is not None:
+            self.dynamic.activate(
+                BeamBatchExecutionView.from_stage_metadata(m).input_width, groups[0].block_size
+            )
         if self.inputs is None:
             self.inputs = GRInputBuffers(
                 self.beam.state.beam_width,
                 worker.model_config.max_model_len,
-                groups[0].kv_cache_spec.block_size,
+                groups[0].block_size,
                 self.beam.state.device,
                 max_batch=len(self.bindings),
             )
@@ -721,9 +721,7 @@ class GPUBeamStageRunner:
         from vllm_gr.v1.attention.backends.beam_attn_gpu import (
             GPUBeamAttentionBatch,
         )
-        from vllm_gr.v1.attention.backends.beam_attn_metadata import (
-            build_async,
-        )
+        from vllm_gr.v1.attention.backends.cuda.metadata import build_async
 
         if self.prepared is None or self.prepared.metadata != m or self.inputs is None:
             raise RuntimeError(
@@ -796,6 +794,8 @@ class GPUBeamStageRunner:
         layout = self._head_layout
         if layout is None:
             return 0
+        if self._flash_temperature_ok and self._head_buffers.can_project_wide(rows):
+            return 0
         use_slicing, cols = head_slice_plan(
             rows,
             int(layout[0].shape[1]),
@@ -804,11 +804,14 @@ class GPUBeamStageRunner:
             self._head_slice_min_rows,
             self._head_slice_max_bytes,
         )
-        return cols if use_slicing else 0
+        return int(cols) if use_slicing else 0
 
     def _decode_logits(self, hidden: torch.Tensor) -> torch.Tensor:
         logits = self._try_transposed_head_logits(hidden)
-        return logits if logits is not None else self.worker.model.compute_logits(hidden)
+        if logits is not None:
+            return logits
+        with gr_vocab_slice():
+            return self.worker.model.compute_logits(hidden)
 
     def _select_from_hidden_slices(
         self,
@@ -818,6 +821,8 @@ class GPUBeamStageRunner:
         scratch: UnconstrainedTopKScratch,
         candidates: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
         counts: torch.Tensor,
+        *,
+        decode_step: int | None = None,
     ) -> None:
         """Reduce the LM head one vocabulary block at a time.
 
@@ -837,40 +842,40 @@ class GPUBeamStageRunner:
             raise RuntimeError("vocabulary slicing requires the transposed head layout")
         transposed, ready = layout
         torch.cuda.current_stream(transposed.device).wait_event(ready)
-        vocab_size = int(transposed.shape[1])
         cols = self._active_slice_cols
         buffer = self._head_buffers.slice_buffer(rows, cols)
         if buffer is None:
             raise RuntimeError("vocabulary slicing requires a slice logits buffer")
         temperatures = self.temperatures[:rows]
 
-        def block(start: int) -> torch.Tensor:
-            width = min(cols, vocab_size - start)
-            # Pack the tail into the same storage with a contiguous row stride.
-            # The previous slice has been consumed before this buffer is reused.
-            target = buffer.view(-1)[: rows * width].view(rows, width)
-            torch.mm(hidden, transposed[:, start : start + width], out=target)
-            return target
-
-        for start in range(0, vocab_size, cols):
+        plan = None
+        if decode_step is not None and scratch.select == "flash_sliced":
+            plan = head_slice_order(
+                self.worker.model.lm_head, decode_step, rows, top_k, transposed.shape[1], cols
+            )
+        order = plan.order() if plan is not None else None
+        slices = project_slices(hidden, transposed, buffer, order=order)
+        for index, (start, logits) in enumerate(slices):
             stream_slice(
-                block(start),
+                logits,
                 temperatures,
                 top_k,
                 scratch,
                 rows,
                 tile_offset=start // LOCAL_TILE_SIZE,
+                first=index == 0,
+                allow_inplace_flash=plan is not None and self._flash_temperature_ok,
             )
         repair_emit(rows, top_k, scratch, *candidates, counts)
+        if plan is not None and order is None:
+            plan.observe(candidates[0], candidates[2])
 
     def _try_transposed_head_logits(self, hidden: torch.Tensor) -> torch.Tensor | None:
         layout = self._head_layout
         if (
             not self._head_slice_request
             or layout is None
-            or hidden.ndim != 2
-            or not hidden.is_contiguous()
-            or hidden.shape[1] != layout[0].shape[0]
+            or not projection_accepts(hidden, layout[0])
         ):
             # The transposed GEMM belongs to the sliced path; the monolithic
             # head keeps the model's own ``compute_logits``.
@@ -895,6 +900,11 @@ class GPUBeamStageRunner:
         execution = self.admit(scheduler_output)
         self._unit_temperature = all(
             entry.metadata.beam_params.temperature in (0, 1) for entry in execution.entries
+        )
+        # Scaling up preserves the ordering of distinct low-precision
+        # inputs. Leave downscaling and its possible underflow on i64.
+        self._flash_temperature_ok = self._unit_temperature or all(
+            0 <= entry.metadata.beam_params.temperature <= 1 for entry in execution.entries
         )
         worker = self.worker
         worker._current_scheduler_output = scheduler_output
@@ -972,22 +982,42 @@ class GPUBeamStageRunner:
                             f"{tuple(tensor.shape)} {tensor.dtype} {tensor.device}"
                         )
                 if self.backend is not None:
-                    self.backend.select_out_unchecked(
-                        self.logits,
-                        ConstraintMetadata(
+                    hidden = self.hidden
+                    # Recheck at the lookup boundary so a publication between
+                    # Forward and sampling cannot reuse an old table workspace.
+                    head = self._streaming_head_for(hidden) if hidden is not None else None
+                    trie_ids = self.trie_ids_by_width.get(layout.input_width)
+                    if head is not None:
+                        assert hidden is not None
+                        head.select(
+                            hidden,
                             self.prefixes[:rows],
                             self.temperatures[:rows],
-                            0,
-                            layout.candidate_top_k,
-                            trie_ids=self.trie_ids_by_width.get(layout.input_width),
-                        ),
-                        out_token_ids=candidates[0],
-                        out_logprobs=candidates[1],
-                        out_valid_mask=candidates[2],
-                        out_valid_counts=self.counts[:rows],
-                        device_step=self.constraint_steps,
-                        specialize_steps=self.hooks.specialize_constraint_steps,
-                    )
+                            candidates,
+                            self.counts[:rows],
+                            self.constraint_steps,
+                            trie_ids=trie_ids,
+                        )
+                    else:
+                        if m.kind is not GRStageKind.PREFILL:
+                            self._head_buffers.release_slice()
+                        logits = self._decode_logits(hidden) if hidden is not None else self.logits
+                        current_backend(self.backend).select_out_unchecked(
+                            logits,
+                            ConstraintMetadata(
+                                self.prefixes[:rows],
+                                self.temperatures[:rows],
+                                0,
+                                layout.candidate_top_k,
+                                trie_ids=trie_ids,
+                            ),
+                            out_token_ids=candidates[0],
+                            out_logprobs=candidates[1],
+                            out_valid_mask=candidates[2],
+                            out_valid_counts=self.counts[:rows],
+                            device_step=self.constraint_steps,
+                            specialize_steps=self.hooks.specialize_constraint_steps,
+                        )
                 else:
                     sliced = self.hidden is not None
                     logits = None if sliced else model_output[:rows]
@@ -1001,13 +1031,16 @@ class GPUBeamStageRunner:
                         or self.unconstrained_topk_scratch.top_k != layout.candidate_top_k
                         or self.unconstrained_topk_scratch.vocab_size != vocab_size
                     ):
+                        selector = self.gr_settings.topk_select
+                        if selector == "flash_sliced" and self._head_slice_request != SLICE_AUTO:
+                            selector = "i64"
                         self.unconstrained_topk_scratch = allocate_unconstrained_topk_scratch(
                             batch_size=len(self.bindings) * self.beam.state.beam_width,
                             vocab_size=vocab_size,
                             top_k=layout.candidate_top_k,
                             device=device,
                             keep_limit=self.gr_settings.topk_keep,
-                            select=self.gr_settings.topk_select,
+                            select=selector,
                             flash_logits=self.beam.workspace.flash_logits,
                         )
                     if sliced:
@@ -1018,6 +1051,7 @@ class GPUBeamStageRunner:
                             self.unconstrained_topk_scratch,
                             candidates,
                             self.counts[:rows],
+                            decode_step=m.decode_step,
                         )
                     else:
                         unconstrained_topk_out(
@@ -1030,6 +1064,7 @@ class GPUBeamStageRunner:
                             candidates[2],
                             self.counts[:rows],
                             unit_temperature=self._unit_temperature,
+                            allow_scaled_flash=self._flash_temperature_ok,
                         )
                 candidate_batch = BeamCandidateBatch(layout, *candidates)
                 if self.dynamic is not None:
@@ -1178,6 +1213,9 @@ class AsyncGRRetireOutput(AsyncModelRunnerOutput):  # type: ignore[misc]
         self._lock = Lock()
         self._output = None
 
+    def get_kv_connector_output(self) -> None:
+        return None
+
     def get_output(self) -> ModelRunnerOutput:
         with self._lock:
             if self._output is not None:
@@ -1192,7 +1230,7 @@ class AsyncGRRetireOutput(AsyncModelRunnerOutput):  # type: ignore[misc]
             if not owner.closed or owner.beam.workspace.execution_owner is owner:
                 raise RuntimeError("Asynchronous scheduling Worker release did not complete")
             m = self.metadata
-            out = ModelRunnerOutput(req_ids=[], req_id_to_index={}, sampled_token_ids=[])
+            out = GRModelRunnerOutput(req_ids=[])
             setattr(
                 out,
                 GR_RETIRE_RESULT_ATTR,
@@ -1254,10 +1292,8 @@ def get_stage_runner(
     dispatch_session = validate_dispatch_session(scheduler_output)
     stages = validate_dispatch(scheduler_output, session=dispatch_session)
     (m,) = stages
-    from vllm_gr.v1.worker.gr_context import (
-        _create_beam_context,
-        _get_gr_config,
-    )
+    from vllm_gr.v1.attention.backends.cuda.context import create_beam_context
+    from vllm_gr.v1.worker.gr_context import _get_gr_config
 
     cfg = _get_gr_config(worker)
     capacity = GRExecutionCapacity(cfg.beam_max_width)
@@ -1282,10 +1318,9 @@ def get_stage_runner(
             "persistent GR requires CUDA async, TP/PP/DP=1, FP16/BF16 and matching capacity"
         )
     backend = getattr(worker, "constraint_backend", None)
+    current = current_backend(backend)
     unconstrained = configured_constraint_mode(cfg) is ConstraintMode.NONE
-    if not unconstrained and (
-        backend is None or not isinstance(backend.get(), CUDAConstraintBackend)
-    ):
+    if not unconstrained and (backend is None or not isinstance(current, CUDAConstraintBackend)):
         raise ValueError("persistent GR requires a loaded canonical CUDA Constraint Table")
     if (
         existing is not None
@@ -1297,18 +1332,18 @@ def get_stage_runner(
             "Asynchronous scheduling captured constraint/model binding cannot change after startup"
         )
     if backend is not None and (
-        not backend.is_ready
-        or backend.info.table_metadata.vocab_size != worker.model_config.get_vocab_size()
-        or any(table.device != worker.device for table in backend._tables())
+        not current.is_ready
+        or current.info.table_metadata.vocab_size != worker.model_config.get_vocab_size()
+        or any(table.device != worker.device for table in current.tables())
     ):
         raise ValueError("constraint backend is not ready or its model/device binding differs")
     candidate_width = resolve_candidate_width(cfg)
     # A request-level per-stage K schedule overrides the configured scalar K.
     required_top_k = max(m.beam_params.per_parent_beam_widths or (candidate_width,))
     if backend is not None and (
-        backend.info.max_rows
+        current.info.max_rows
         < hooks_type.required_constraint_rows(len(m.request_ids), cfg.beam_max_width)
-        or backend.info.max_top_k < required_top_k
+        or current.info.max_top_k < required_top_k
     ):
         raise ValueError(
             "constraint backend capacity is smaller than requested Beam or candidate widths"
@@ -1359,7 +1394,7 @@ def get_stage_runner(
         BeamPostprocessWorkspaceKey(cfg.beam_max_width, candidate_width, worker.model_config.dtype)
     )
     view = BeamBatchExecutionView.from_stage_metadata(m)
-    trie_count = backend.info.table_metadata.trie_count if backend is not None else 1
+    trie_count = current.info.table_metadata.trie_count if current is not None else 1
     trie_ids = None
     if m.session_init is not None:
         trie_ids = tuple(item.trie_id for item in m.session_init.items)
@@ -1373,7 +1408,7 @@ def get_stage_runner(
         raise ValueError("multi-trie execution requires the initial batch request")
     context = getattr(worker, "_beam_context", None)
     if context is None:
-        context = _create_beam_context(worker, cfg, max_batch=max(SUPPORTED_BATCH_SIZES))
+        context = create_beam_context(worker, cfg, max_batch=max(SUPPORTED_BATCH_SIZES))
         worker._beam_context = context
     if (
         context.registry.num_active_sessions
@@ -1586,3 +1621,39 @@ def get_stage_runner(
     adapter._dispatch_session = dispatch_session
     adapter._validated_dispatch = (scheduler_output, stages, dispatch_session)
     return cast(GPUBeamStageRunner, adapter)
+
+
+def cancel_finished_stage(worker: Any, finished: Collection[str]) -> None:
+    owner = getattr(worker, "_gr_gpu_stage_runner", None)
+    if owner is not None and not owner.closed and owner.binding.native_request_id in finished:
+        owner.cancel(owner.binding)
+
+
+def execute_cuda_stage(
+    worker: Any,
+    scheduled: Any,
+    original: Callable[..., Any],
+    *args: Any,
+    hooks_type: CudaStageHooksType,
+    **kwargs: Any,
+) -> Any:
+    owner = get_stage_runner(worker, scheduled, hooks_type=hooks_type)
+    try:
+        return owner.execute(scheduled, original, *args, **kwargs)
+    except Exception as error:
+        owner.execution_error = error
+        raise
+
+
+def _stage_graph_status(worker: Any) -> dict[str, Any]:
+    graph = getattr(worker, "_beam_decode_graph", None)
+    runtime = getattr(worker, "_gr_v2_runtime", None)
+    failures = (
+        getattr(runtime, "startup_failures", None)
+        if runtime is not None
+        else getattr(worker, "_gr_decode_capture_failures", None)
+    )
+    return {
+        "captured": graph.captured_shapes() if graph is not None else [],
+        "fallback": {str(batch): "capture_unsupported" for batch in (failures or {})},
+    }

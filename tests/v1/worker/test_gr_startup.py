@@ -2,8 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 """Startup graph publication is conditional on capture, release and GPU health."""
 
-from collections.abc import Callable
-from functools import partial
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import Mock
@@ -18,16 +16,20 @@ from tests.helpers.gr_config import (
 )
 from vllm_gr.config import GRConfig
 from vllm_gr.config.models import DEFAULT_DEPLOYMENT, DeploymentOptions
-from vllm_gr.v1.worker import gr_startup as startup
 from vllm_gr.v1.worker.cuda import gpu_beam_stage_runner as stages
+from vllm_gr.v1.worker.cuda import stage_capture as startup
 from vllm_gr.v1.worker.cuda.beam_decode_graph import BeamDecodeCaptureUnsupported
 from vllm_gr.v1.worker.cuda.gpu_stage_hooks import CudaStageHooks
-from vllm_gr.v1.worker.cuda.v1.gpu_beam_stage_runner_v1 import CudaStageHooksV1
 from vllm_gr.v1.worker.cuda.v2.gpu_beam_stage_runner_v2 import CudaStageHooksV2
 from vllm_gr.v1.worker.cuda.v2.gpu_model_runner_v2_resources import (
     capture_multibatch_forward,
     get_v2_runtime,
 )
+
+
+# The test mypy group skips production imports, so it sees this base as Any.
+class _OtherHooks(CudaStageHooksV2):  # type: ignore[misc]
+    """A distinct hooks type, used to exercise the exact-type binding rule."""
 
 
 def _capture_failed(worker: SimpleNamespace) -> bool:
@@ -83,7 +85,8 @@ def capture_runtime(monkeypatch: pytest.MonkeyPatch) -> CaptureRuntime:
         positions=Mock(),
         execution_mask=Mock(),
         beam=SimpleNamespace(
-            session=SimpleNamespace(context=SimpleNamespace(decode_step_buf=Mock()))
+            session=SimpleNamespace(context=SimpleNamespace(decode_step_buf=Mock())),
+            workspace=SimpleNamespace(radix_scratch=None),
         ),
         capture_forward=Mock(return_value=graph),
     )
@@ -115,21 +118,127 @@ def _capture(worker: SimpleNamespace, *, allow: bool = True) -> bool:
     return bool(capture_multibatch_forward(worker, allow_eager_fallback=allow))
 
 
+@pytest.fixture  # type: ignore[misc]
+def radix_capture_runtime(
+    capture_runtime: CaptureRuntime, monkeypatch: pytest.MonkeyPatch
+) -> tuple[CaptureRuntime, Mock]:
+    from contextlib import nullcontext
+
+    from vllm_gr.ops.cuda import beam_radix_topk as radix
+    from vllm_gr.v1.worker.cuda.beam_search_runner import BeamSearchRunner
+
+    _worker, owner, _graph, _stream, _health = capture_runtime
+    workspace = SimpleNamespace(
+        radix_scratch=object(),
+        radix_graphs={},
+        topk_scores=torch.empty(1, 4, 4),
+    )
+    runner = cast(Any, BeamSearchRunner.__new__(BeamSearchRunner))
+    runner.workspace = workspace
+    runner.workspace_index = 0
+    runner._scratch = {
+        "parent_scores": torch.empty(1, 4),
+        "selection_mask": torch.ones(1, 16, dtype=torch.bool),
+    }
+    owner.beam.workspace = workspace
+    owner.beam.runners = (runner,)
+    operations = Mock()
+    monkeypatch.setattr(radix, "beam_radix_topk_out", operations)
+    monkeypatch.setattr(torch.cuda, "Stream", Mock(return_value=Mock()))
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", Mock(return_value=Mock()))
+    monkeypatch.setattr(torch.cuda, "stream", lambda *args, **kwargs: nullcontext())
+    monkeypatch.setattr(torch.cuda, "graph", lambda *args, **kwargs: nullcontext())
+    return capture_runtime, operations
+
+
 @pytest.mark.l1  # type: ignore[misc]
-def test_cuda_startup_requires_explicit_hooks(capture_runtime: CaptureRuntime) -> None:
-    with pytest.raises(ValueError, match="requires explicit stage hooks"):
-        startup.capture_async_forward(capture_runtime[0])
-    cast(Mock, stages.get_stage_runner).assert_not_called()
+def test_radix_capture_refusal_preserves_forward_graph(
+    radix_capture_runtime: tuple[CaptureRuntime, Mock],
+) -> None:
+    runtime, operations = radix_capture_runtime
+    worker, owner, graph, stream, health = runtime
+    operations.side_effect = [
+        None,
+        RuntimeError("operation not supported when stream is capturing"),
+    ]
+
+    assert _capture(worker)
+    assert owner.graph is graph
+    assert owner.beam.workspace.radix_graphs == {}
+    assert operations.call_count == 2
+    assert owner.closed
+    health.assert_called_once_with(torch.device("cpu"))
+    stream.synchronize.assert_called_once_with()
+    graph.clear.assert_not_called()
+    assert not get_v2_runtime(worker).capture_failed
 
 
-@pytest.mark.parametrize("hooks_type", [CudaStageHooksV1, CudaStageHooksV2])  # type: ignore[misc]
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "phase,message",
+    [
+        ("warmup", "operation not supported when stream is capturing"),
+        ("capture", "illegal memory access"),
+        ("capture", "operation failed due to a previous error during capture"),
+        ("capture", "shape mismatch"),
+    ],
+)
+def test_radix_warmup_and_fatal_capture_failures_abort_startup(
+    radix_capture_runtime: tuple[CaptureRuntime, Mock], phase: str, message: str
+) -> None:
+    runtime, operations = radix_capture_runtime
+    worker, owner, graph, _stream, health = runtime
+    error = RuntimeError(message)
+    operations.side_effect = error if phase == "warmup" else [None, error]
+
+    with pytest.raises(RuntimeError) as caught:
+        _capture(worker)
+    assert caught.value is error
+    assert owner.graph is None
+    assert owner.beam.workspace.radix_graphs == {}
+    assert owner.closed
+    graph.clear.assert_called_once_with()
+    health.assert_not_called()
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("failure", ["capturing", "synchronize"])  # type: ignore[misc]
+def test_radix_capture_refusal_requires_healthy_device(
+    radix_capture_runtime: tuple[CaptureRuntime, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    runtime, operations = radix_capture_runtime
+    worker, owner, graph, _stream, health = runtime
+    operations.side_effect = [
+        None,
+        RuntimeError("operation not supported when stream is capturing"),
+    ]
+    if failure == "capturing":
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+        expected = "did not leave capture mode"
+    else:
+        health.side_effect = RuntimeError("illegal memory access")
+        expected = "illegal memory access"
+
+    with pytest.raises(RuntimeError, match=expected):
+        _capture(worker)
+    assert owner.graph is None
+    assert owner.beam.workspace.radix_graphs == {}
+    assert owner.closed
+    graph.clear.assert_called_once_with()
+
+
+@pytest.mark.parametrize("hooks_type", [CudaStageHooksV2])  # type: ignore[misc]
 def test_success_publishes_only_after_release_and_sync(
     capture_runtime: CaptureRuntime,
     hooks_type: type[CudaStageHooks],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     worker, owner, graph, stream, health = capture_runtime
-    assert startup.capture_async_forward(worker, hooks_type=hooks_type)
+    info = Mock()
+    monkeypatch.setattr(startup.logger, "info", info)
+    assert capture_multibatch_forward(worker)
     assert cast(Mock, stages.get_stage_runner).call_args.kwargs == {
         "hooks_type": hooks_type,
         "for_startup_capture": True,
@@ -147,6 +256,82 @@ def test_success_publishes_only_after_release_and_sync(
     stream.synchronize.assert_called_once()
     health.assert_not_called()
     graph.clear.assert_not_called()
+    info.assert_not_called()
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "hooks_type,profile_only",
+    [(CudaStageHooksV2, False), (CudaStageHooksV2, True)],
+)
+def test_startup_summarizes_radix_capture_across_batches(
+    capture_runtime: CaptureRuntime,
+    hooks_type: type[CudaStageHooks],
+    profile_only: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm_gr.v1.worker.cuda.beam_radix_selection_graph import (
+        BeamRadixSelectionGraph,
+    )
+    from vllm_gr.v1.worker.cuda.beam_search_runner import BeamSearchRunner
+
+    worker, owner, graph, _stream, _health = capture_runtime
+    update_worker_config(
+        worker,
+        enable_radix_topk=True,
+        deployment=DeploymentOptions(beam_batch_sizes=(2, 4)),
+    )
+    worker.vllm_config.scheduler_config.max_num_seqs = 4
+    workspace = SimpleNamespace(
+        radix_scratch=object(),
+        radix_graphs={},
+        topk_scores=torch.empty(4, 4, 4),
+    )
+    owner.beam.workspace = workspace
+    runners = []
+    for row in range(4):
+        runner = cast(Any, BeamSearchRunner.__new__(BeamSearchRunner))
+        runner.workspace = workspace
+        runner.workspace_index = row
+        runner._scratch = {
+            "parent_scores": torch.empty(4),
+            "selection_mask": torch.empty(16, dtype=torch.bool),
+        }
+        runners.append(runner)
+
+    def prepare_stage(
+        _worker: SimpleNamespace, scheduled: SimpleNamespace, **_kwargs: Any
+    ) -> SimpleNamespace:
+        owner.graph = None
+        owner.closed = False
+        owner.beam.runners = runners[: len(scheduled.num_scheduled_tokens)]
+        return owner
+
+    monkeypatch.setattr(stages, "get_stage_runner", prepare_stage)
+
+    # Row 0 is reused. Row 1 succeeds on retry, and only row 2 uses eager Radix.
+    capture_results = iter((object(), None, object(), None, object()))
+
+    def capture_selection(*_args: Any) -> object | None:
+        assert owner.capture_forward.call_count == owner.release.call_count + 1
+        return next(capture_results)
+
+    capture = Mock(side_effect=capture_selection)
+    monkeypatch.setattr(BeamRadixSelectionGraph, "capture", capture)
+    info = Mock()
+    monkeypatch.setattr(startup.logger, "info", info)
+
+    assert capture_multibatch_forward(worker, profile_only=profile_only)
+    assert [call.args[1].data_ptr() for call in capture.call_args_list] == [
+        workspace.topk_scores[row].data_ptr() for row in (0, 1, 1, 2, 3)
+    ]
+    assert owner.graph is graph
+    if profile_only:
+        info.assert_not_called()
+    else:
+        info.assert_called_once_with(
+            "Radix selection startup capture: captured_rows=%d, eager_rows=%d", 3, 1
+        )
 
 
 @pytest.mark.parametrize("batch_size", range(1, 9))  # type: ignore[misc]
@@ -158,7 +343,7 @@ def test_opt_in_startup_capture_uses_requested_rows(
     )
     worker, owner, _graph, _stream, _health = capture_runtime
     worker.vllm_config.scheduler_config.max_num_seqs = batch_size
-    assert startup.capture_async_forward(worker, hooks_type=CudaStageHooksV1)
+    assert capture_multibatch_forward(worker)
     scheduled = cast(Mock, stages.get_stage_runner).call_args.args[1]
     prefill = scheduled.gr_stage_metadata["__async_scheduling_startup_capture__"]
     decode = owner.prepare_cpu.call_args.args[0]
@@ -171,24 +356,17 @@ def test_opt_in_startup_capture_uses_requested_rows(
     owner.release.assert_called_once()
 
 
-@pytest.mark.parametrize("v2", [False, True])  # type: ignore[misc]
 def test_cuda_startup_skips_batches_above_capacity(
-    capture_runtime: CaptureRuntime, v2: bool
+    capture_runtime: CaptureRuntime,
 ) -> None:
     worker, owner, *_ = capture_runtime
     update_worker_config(worker, deployment=DeploymentOptions(beam_batch_sizes=(4,)))
-    capture = (
-        capture_multibatch_forward
-        if v2
-        else partial(startup.capture_async_forward, hooks_type=CudaStageHooksV1)
-    )
-    assert not capture(worker)
+    assert not capture_multibatch_forward(worker)
     owner.capture_forward.assert_not_called()
 
 
-@pytest.mark.parametrize("v2", [False, True])  # type: ignore[misc]
 def test_prefix_calibration_precedes_decode_capture(
-    capture_runtime: CaptureRuntime, monkeypatch: pytest.MonkeyPatch, v2: bool
+    capture_runtime: CaptureRuntime, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from vllm_gr.v1.attention.backends import beam_prefix_calibrate as calibrate
 
@@ -198,13 +376,8 @@ def test_prefix_calibration_precedes_decode_capture(
     monkeypatch.setattr(calibrate, "ensure_prefix_calibration", initialize)
     monkeypatch.setattr(startup, "_capture_batch", capture)
     worker = capture_runtime[0]
-    entry = (
-        capture_multibatch_forward
-        if v2
-        else partial(startup.capture_async_forward, hooks_type=CudaStageHooksV1)
-    )
 
-    assert entry(worker)
+    assert capture_multibatch_forward(worker)
     initialize.assert_called_once_with(worker)
     assert events == ["calibration", "capture"]
 
@@ -219,18 +392,12 @@ def test_default_capture_batch_list() -> None:
     assert DEFAULT_DEPLOYMENT.beam_batch_sizes == (1, 2, 4)
 
 
-@pytest.mark.parametrize("v2", [False, True])  # type: ignore[misc]
-def test_single_step_skips_decode_capture(capture_runtime: CaptureRuntime, v2: bool) -> None:
+def test_single_step_skips_decode_capture(capture_runtime: CaptureRuntime) -> None:
     worker, owner, _graph, _stream, _health = capture_runtime
     update_worker_config(worker, beam_max_decode_steps=1)
-    entry = (
-        capture_multibatch_forward
-        if v2
-        else partial(startup.capture_async_forward, hooks_type=CudaStageHooksV1)
-    )
 
-    assert not entry(worker)
-    assert not entry(worker)
+    assert not capture_multibatch_forward(worker)
+    assert not capture_multibatch_forward(worker)
     cast(Mock, stages.get_stage_runner).assert_not_called()
     owner.capture_forward.assert_not_called()
     owner.release.assert_not_called()
@@ -318,14 +485,6 @@ def test_capture_mode_must_have_ended(
     health.assert_not_called()
 
 
-def test_v1_does_not_opt_into_optional_fallback(capture_runtime: CaptureRuntime) -> None:
-    worker, owner, _graph, _stream, _health = capture_runtime
-    owner.capture_forward.side_effect = BeamDecodeCaptureUnsupported("capture unsupported")
-    with pytest.raises(BeamDecodeCaptureUnsupported):
-        startup.capture_async_forward(worker, hooks_type=CudaStageHooksV1)
-    assert not _capture_failed(worker)
-
-
 def test_successful_release_must_close_owner(capture_runtime: CaptureRuntime) -> None:
     worker, owner, graph, _stream, _health = capture_runtime
     owner.release.side_effect = None
@@ -336,62 +495,45 @@ def test_successful_release_must_close_owner(capture_runtime: CaptureRuntime) ->
 
 
 @pytest.mark.parametrize("ready", [False, True])  # type: ignore[misc]
-@pytest.mark.parametrize("use_v2", [False, True])  # type: ignore[misc]
 def test_repeated_startup_accepts_only_completed_capture(
-    capture_runtime: CaptureRuntime, ready: bool, use_v2: bool
+    capture_runtime: CaptureRuntime, ready: bool
 ) -> None:
     worker, owner, graph, _stream, _health = capture_runtime
     worker._gr_gpu_stage_runner = owner
-    if use_v2:
-        get_v2_runtime(worker).startup_failures = {}
-    else:
-        worker._gr_decode_capture_failures = {}
+    get_v2_runtime(worker).startup_failures = {}
     worker._beam_decode_graph = graph
     graph.select = Mock(return_value=graph)
-    owner.hooks = CudaStageHooksV2(worker) if use_v2 else CudaStageHooksV1(worker)
+    owner.hooks = CudaStageHooksV2(worker)
     owner.graph = graph
     owner.closed = ready
-    capture: Callable[[SimpleNamespace], bool] = _capture
-    if not use_v2:
-        capture = partial(startup.capture_async_forward, hooks_type=CudaStageHooksV1)
     if ready:
-        assert capture(worker)
+        assert _capture(worker)
     else:
         with pytest.raises(RuntimeError, match="incomplete capture state"):
-            capture(worker)
+            _capture(worker)
     owner.capture_forward.assert_not_called()
     cast(Mock, stages.get_stage_runner).assert_not_called()
 
 
 @pytest.mark.l1  # type: ignore[misc]
-@pytest.mark.parametrize("use_v2", [False, True])  # type: ignore[misc]
 def test_repeated_startup_rejects_different_hooks_without_recapture(
-    capture_runtime: CaptureRuntime, use_v2: bool
+    capture_runtime: CaptureRuntime,
 ) -> None:
     worker, owner, graph, _stream, _health = capture_runtime
     worker._gr_gpu_stage_runner = owner
-    if use_v2:
-        get_v2_runtime(worker).startup_failures = {}
-    else:
-        worker._gr_decode_capture_failures = {}
+    get_v2_runtime(worker).startup_failures = {}
     worker._beam_decode_graph = graph
     graph.select = Mock(return_value=graph)
-    hooks = CudaStageHooksV1(worker) if use_v2 else CudaStageHooksV2(worker)
+    hooks = _OtherHooks(worker)
     owner.hooks = hooks
     owner.graph = graph
     owner.closed = True
-    capture: Callable[[SimpleNamespace], bool] = _capture
-    if not use_v2:
-        capture = partial(startup.capture_async_forward, hooks_type=CudaStageHooksV1)
     with pytest.raises(ValueError, match="hooks cannot change"):
-        capture(worker)
+        _capture(worker)
     assert owner.hooks is hooks
     assert owner.graph is graph
     assert owner.closed
-    if use_v2:
-        assert get_v2_runtime(worker).startup_failures == {}
-    else:
-        assert worker._gr_decode_capture_failures == {}
+    assert get_v2_runtime(worker).startup_failures == {}
     graph.select.assert_not_called()
     owner.capture_forward.assert_not_called()
     cast(Mock, stages.get_stage_runner).assert_not_called()
@@ -424,32 +566,20 @@ def test_decode_graph_capture_failure_falls_back_only_when_recorded() -> None:
     assert stages.should_replay_decode_graph(worker, graph=None) is False
 
 
-@pytest.mark.parametrize("v2", [False, True])  # type: ignore[misc]
-def test_startup_batch_plan_is_shared_by_both_runners(
-    capture_runtime: CaptureRuntime, monkeypatch: pytest.MonkeyPatch, v2: bool
+def test_startup_batch_plan_is_shared(
+    capture_runtime: CaptureRuntime, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "0" if v2 else "1")
     update_worker_config(capture_runtime[0], deployment=DeploymentOptions(beam_batch_sizes=(2, 4)))
     worker = capture_runtime[0]
     worker.vllm_config.scheduler_config.max_num_seqs = 4
     capture = Mock(return_value=None)
     monkeypatch.setattr(startup, "_capture_batch", capture)
-    entry = (
-        capture_multibatch_forward
-        if v2
-        else partial(startup.capture_async_forward, hooks_type=CudaStageHooksV1)
-    )
-    assert entry(worker)
+    assert capture_multibatch_forward(worker)
     assert [call.args[1] for call in capture.call_args_list] == [2, 4]
-    assert (
-        getattr(getattr(worker, "_gr_v2_runtime", None), "startup_failures", None) is not None
-    ) is v2
-    if not v2:
-        assert worker._gr_decode_capture_failures == {}
+    assert getattr(getattr(worker, "_gr_v2_runtime", None), "startup_failures", None) is not None
 
 
-@pytest.mark.parametrize("v2", [False, True])  # type: ignore[misc]
-def test_missing_decode_graph_is_lazy_only_for_v1(v2: bool) -> None:
+def test_missing_decode_graph_is_not_captured_lazily() -> None:
     graph = SimpleNamespace(ready=False, replay=Mock(return_value="hidden"))
     graph.capture = Mock(side_effect=lambda *args, **kwargs: setattr(graph, "ready", True))
     worker = SimpleNamespace(
@@ -479,22 +609,15 @@ def test_missing_decode_graph_is_lazy_only_for_v1(v2: bool) -> None:
         _decode_logits=Mock(return_value="logits"),
         _forward=Mock(),
     )
-    hooks = (CudaStageHooksV2 if v2 else CudaStageHooksV1)(worker)
+    hooks = CudaStageHooksV2(worker)
     hooks.decode_graph = Mock(return_value=graph)
-    if v2:
-        with pytest.raises(RuntimeError, match="not ready"):
-            hooks.decode_logits(owner)
-        graph.capture.assert_not_called()
-        graph.replay.assert_not_called()
-    else:
-        assert hooks.decode_logits(owner) == "logits"
-        graph.capture.assert_called_once_with(owner._forward_hidden, persistent_install=True)
-        graph.replay.assert_called_once()
-        owner._decode_logits.assert_called_once_with("hidden")
+    with pytest.raises(RuntimeError, match="not ready"):
+        hooks.decode_logits(owner)
+    graph.capture.assert_not_called()
+    graph.replay.assert_not_called()
 
 
-@pytest.mark.parametrize("v2", [False, True])  # type: ignore[misc]
-def test_eager_decode_keeps_forward_entry_and_slices_before_logits(v2: bool) -> None:
+def test_eager_decode_keeps_forward_entry_and_slices_before_logits() -> None:
     worker = SimpleNamespace(
         model_config=SimpleNamespace(enforce_eager=True),
         vllm_config=worker_config(GRConfig(deployment=DEFAULT_DEPLOYMENT, beam_graph_enabled=True)),
@@ -510,7 +633,7 @@ def test_eager_decode_keeps_forward_entry_and_slices_before_logits(v2: bool) -> 
         _forward_hidden=Mock(),
         _decode_logits=Mock(return_value="logits"),
     )
-    hooks = (CudaStageHooksV2 if v2 else CudaStageHooksV1)(worker)
+    hooks = CudaStageHooksV2(worker)
     assert hooks.supports_transposed_head
 
     assert hooks.decode_logits(owner) == "logits"
@@ -540,9 +663,8 @@ def test_eager_decode_keeps_forward_entry_and_slices_before_logits(v2: bool) -> 
     assert torch.equal(owner.hidden, smaller)
 
 
-@pytest.mark.parametrize("v2", [False, True])  # type: ignore[misc]
 @pytest.mark.parametrize("sliced", [False, True])  # type: ignore[misc]
-def test_graph_replay_consumes_hidden_through_shared_logits(v2: bool, sliced: bool) -> None:
+def test_graph_replay_consumes_hidden_through_shared_logits(sliced: bool) -> None:
     hidden = torch.zeros((2, 4))
     graph = SimpleNamespace(ready=True, replay=Mock(return_value=hidden))
     worker = SimpleNamespace(
@@ -562,7 +684,7 @@ def test_graph_replay_consumes_hidden_through_shared_logits(v2: bool, sliced: bo
         _decode_logits=Mock(return_value="logits"),
         _forward=Mock(return_value="eager"),
     )
-    hooks = (CudaStageHooksV2 if v2 else CudaStageHooksV1)(worker)
+    hooks = CudaStageHooksV2(worker)
     hooks.decode_graph = Mock(return_value=graph)
 
     result = hooks.decode_logits(owner)

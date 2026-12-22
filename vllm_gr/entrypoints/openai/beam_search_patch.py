@@ -19,6 +19,8 @@ _SUBMIT_REQUEST_ID_PATCH_MARKER = "_vllm_gr_submit_request_id_patch"
 _COMPLETION_TRIE_IDS: ContextVar[Iterator[int] | None] = ContextVar(
     "completion_trie_ids", default=None
 )
+_BEAM_PREFLIGHT_COUNT: ContextVar[int | None] = ContextVar("gr_beam_preflight_count", default=None)
+_BEAM_PREFLIGHT_PATCH_MARKER = "_vllm_gr_beam_render_admission"
 
 
 def beam_search_dispatch(
@@ -29,6 +31,8 @@ def beam_search_dispatch(
     lora_request: LoRARequest | None = None,
     trace_headers: Mapping[str, str] | None = None,
     session_id: str | None = None,
+    priority: int = 0,
+    data_parallel_rank: int | None = None,
     *,
     trie_ids: list[int] | tuple[int, ...] | None = None,
 ) -> AsyncGenerator[RequestOutput, None]:
@@ -56,6 +60,8 @@ def beam_search_dispatch(
         lora_request=lora_request,
         trace_headers=trace_headers,
         session_id=session_id,
+        priority=priority,
+        data_parallel_rank=data_parallel_rank,
         **trie_kwargs,
     )
 
@@ -68,6 +74,56 @@ def patch_beam_search():
     GenerateBaseServing.beam_search = beam_search_dispatch
     patch_admission_rejection_reporting()
     patch_completion_batch()
+    patch_beam_render_admission()
+
+
+def patch_beam_render_admission() -> None:
+    from functools import wraps
+
+    from vllm.entrypoints.generate.base.serving import GenerateBaseServing
+    from vllm.entrypoints.openai.chat_completion.serving import OpenAIServingChat
+    from vllm.entrypoints.openai.completion.serving import OpenAIServingCompletion
+    from vllm.renderers.inputs.preprocess import prompt_to_seq
+
+    from vllm_gr.config import GRConfig
+
+    preflight = GenerateBaseServing._preflight
+    if not getattr(preflight, _BEAM_PREFLIGHT_PATCH_MARKER, False):
+
+        @wraps(preflight)
+        def preflight_with_beam_count(self, n=1):
+            count = _BEAM_PREFLIGHT_COUNT.get()
+            return preflight(self, n if count is None else count)
+
+        setattr(preflight_with_beam_count, _BEAM_PREFLIGHT_PATCH_MARKER, True)
+        GenerateBaseServing._preflight = preflight_with_beam_count
+
+    def wrap(render, count_prompts):
+        if getattr(render, _BEAM_PREFLIGHT_PATCH_MARKER, False):
+            return render
+
+        @wraps(render)
+        async def render_with_beam_count(self, request, *args, **kwargs):
+            active = (
+                request.use_beam_search
+                and GRConfig.from_vllm_config(self.engine_client.vllm_config).beam_max_width
+                is not None
+            )
+            # Keep the original request, including changes made by the renderer.
+            token = _BEAM_PREFLIGHT_COUNT.set(count_prompts(request) if active else None)
+            try:
+                return await render(self, request, *args, **kwargs)
+            finally:
+                _BEAM_PREFLIGHT_COUNT.reset(token)
+
+        setattr(render_with_beam_count, _BEAM_PREFLIGHT_PATCH_MARKER, True)
+        return render_with_beam_count
+
+    OpenAIServingChat.render_chat_request = wrap(OpenAIServingChat.render_chat_request, lambda _: 1)
+    OpenAIServingCompletion.render_completion_request = wrap(
+        OpenAIServingCompletion.render_completion_request,
+        lambda request: len(prompt_to_seq(request.prompt)) if request.prompt is not None else 1,
+    )
 
 
 def patch_admission_rejection_reporting():
@@ -88,7 +144,7 @@ def patch_admission_rejection_reporting():
     from vllm.exceptions import VLLMValidationError
 
     from vllm_gr.v1.engine.output_processor import (
-        _CLIENT_REQUEST_ID,
+        _ENGINE_REQUEST_IDS,
         take_admission_rejection,
     )
 
@@ -104,7 +160,7 @@ def patch_admission_rejection_reporting():
             message = take_admission_rejection(
                 getattr(self, "engine_client", None),
                 request_id,
-                _CLIENT_REQUEST_ID.get(),
+                _ENGINE_REQUEST_IDS.get(),
             )
             if message is not None:
                 raise VLLMValidationError(message)
@@ -128,18 +184,62 @@ def patch_client_request_id():
     a caller's name through ``BaseServing._base_request_id`` and nowhere
     else, and every request -- completing, beam session, or batch item --
     reaches the frontend's request table through ``OutputProcessor.add_request``.
-    The first publishes the resolved name for the request being handled in that
-    task, the second records the engine request it became.
+    The first starts the list of engine requests for the request being handled
+    in that task, the second appends each one it became: a prompt list or
+    ``n > 1`` submits several.
+
+    A streamed response is iterated outside the task that resolved its id
+    (``with_cancellation`` runs the handler in a task of its own), so the
+    stream generators carry the list along with them.
     """
     from functools import wraps
 
+    from vllm.entrypoints.openai.chat_completion.serving import OpenAIServingChat
+    from vllm.entrypoints.openai.completion.serving import OpenAIServingCompletion
     from vllm.entrypoints.serve.engine.serving import BaseServing
     from vllm.v1.engine.output_processor import OutputProcessor
 
     from vllm_gr.v1.engine.output_processor import (
-        _CLIENT_REQUEST_ID,
-        remember_client_request_id,
+        _ENGINE_REQUEST_IDS,
+        start_client_request_ids,
+        track_engine_request_id,
     )
+
+    for owner, name in (
+        (OpenAIServingCompletion, "completion_stream_generator"),
+        (OpenAIServingChat, "chat_completion_stream_generator"),
+    ):
+        original_stream = getattr(owner, name)
+        if getattr(original_stream, _CLIENT_REQUEST_ID_PATCH_MARKER, False):
+            continue
+
+        def patched_stream(*args, _original=original_stream, **kwargs):
+            engine_request_ids = _ENGINE_REQUEST_IDS.get()
+            stream = _original(*args, **kwargs)
+
+            async def carried():
+                try:
+                    while True:
+                        token = _ENGINE_REQUEST_IDS.set(engine_request_ids)
+                        try:
+                            chunk = await anext(stream)
+                        except StopAsyncIteration:
+                            break
+                        finally:
+                            _ENGINE_REQUEST_IDS.reset(token)
+                        yield chunk
+                finally:
+                    token = _ENGINE_REQUEST_IDS.set(engine_request_ids)
+                    try:
+                        await stream.aclose()
+                    finally:
+                        _ENGINE_REQUEST_IDS.reset(token)
+
+            return carried()
+
+        wrapped_stream = wraps(original_stream)(patched_stream)
+        setattr(wrapped_stream, _CLIENT_REQUEST_ID_PATCH_MARKER, True)
+        setattr(owner, name, wrapped_stream)
 
     original_base_request_id = BaseServing._base_request_id
     if not getattr(original_base_request_id, _CLIENT_REQUEST_ID_PATCH_MARKER, False):
@@ -147,7 +247,7 @@ def patch_client_request_id():
         @wraps(original_base_request_id)
         def patched_base_request_id(raw_request, default=None):
             request_id = original_base_request_id(raw_request, default)
-            _CLIENT_REQUEST_ID.set(request_id)
+            _ENGINE_REQUEST_IDS.set(start_client_request_ids())
             return request_id
 
         setattr(patched_base_request_id, _CLIENT_REQUEST_ID_PATCH_MARKER, True)
@@ -159,9 +259,7 @@ def patch_client_request_id():
 
     @wraps(original_add_request)
     def patched_add_request(self, request, prompt, parent_req=None, request_index=0, queue=None):
-        client_request_id = _CLIENT_REQUEST_ID.get()
-        if client_request_id is not None:
-            remember_client_request_id(self, client_request_id, request.request_id)
+        track_engine_request_id(self, request.request_id, _ENGINE_REQUEST_IDS.get())
         return original_add_request(self, request, prompt, parent_req, request_index, queue)
 
     setattr(patched_add_request, _SUBMIT_REQUEST_ID_PATCH_MARKER, True)
@@ -227,6 +325,21 @@ def _validate_beam_search_dispatch_patch() -> str | None:
     return None
 
 
+def _validate_beam_render_admission() -> str | None:
+    from vllm.entrypoints.generate.base.serving import GenerateBaseServing
+    from vllm.entrypoints.openai.chat_completion.serving import OpenAIServingChat
+    from vllm.entrypoints.openai.completion.serving import OpenAIServingCompletion
+
+    for owner, name in (
+        (GenerateBaseServing, "_preflight"),
+        (OpenAIServingChat, "render_chat_request"),
+        (OpenAIServingCompletion, "render_completion_request"),
+    ):
+        if not getattr(getattr(owner, name, None), _BEAM_PREFLIGHT_PATCH_MARKER, False):
+            return f"{owner.__name__}.{name} does not reference the GR admission wrapper"
+    return None
+
+
 def _validate_admission_rejection_patch() -> str | None:
     from vllm.entrypoints.generate.base.serving import GenerateBaseServing
 
@@ -240,9 +353,17 @@ def _validate_admission_rejection_patch() -> str | None:
 
 
 def _validate_client_request_id_patch() -> str | None:
+    from vllm.entrypoints.openai.chat_completion.serving import OpenAIServingChat
+    from vllm.entrypoints.openai.completion.serving import OpenAIServingCompletion
     from vllm.entrypoints.serve.engine.serving import BaseServing
     from vllm.v1.engine.output_processor import OutputProcessor
 
+    for owner, name in (
+        (OpenAIServingCompletion, "completion_stream_generator"),
+        (OpenAIServingChat, "chat_completion_stream_generator"),
+    ):
+        if not getattr(getattr(owner, name, None), _CLIENT_REQUEST_ID_PATCH_MARKER, False):
+            return f"{owner.__name__}.{name} does not reference the GR client-request-id wrapper"
     if not getattr(
         getattr(BaseServing, "_base_request_id", None), _CLIENT_REQUEST_ID_PATCH_MARKER, False
     ):
@@ -265,6 +386,7 @@ def validate_openai_beam_search_patch() -> str | None:
         detail
         for detail in (
             _validate_beam_search_dispatch_patch(),
+            _validate_beam_render_admission(),
             _validate_admission_rejection_patch(),
             _validate_client_request_id_patch(),
             validate_completion_batch_patch(),

@@ -13,8 +13,13 @@ import triton
 from vllm_gr.ops.cuda import beam_state as ops
 from vllm_gr.ops.cuda.beam_kv_reorder import (
     _select_kv_gather_kernel,
+    _select_kv_gather_vec4_kernel,
     _select_kv_scatter_kernel,
+    _select_kv_scatter_vec4_kernel,
+    build_vec4_kv_reorder_kwargs,
+    can_use_vec4_kv_reorder,
 )
+from vllm_gr.ops.cuda.beam_radix_topk import beam_radix_topk_out
 from vllm_gr.ops.cuda.beam_selection import (
     _group_beam_outputs_kernel,
     _hierarchical_topk_out,
@@ -22,6 +27,7 @@ from vllm_gr.ops.cuda.beam_selection import (
 )
 from vllm_gr.v1.beam.execution_batch import BeamBatchExecutionView
 from vllm_gr.v1.beam.session import BeamSearchSession
+from vllm_gr.v1.worker.cuda.beam_radix_selection_graph import BeamRadixSelectionGraph
 from vllm_gr.v1.worker.cuda.beam_state import BeamSearchState
 from vllm_gr.v1.worker.cuda.gpu_postprocess_workspace import BeamPostprocessWorkspace
 
@@ -150,12 +156,20 @@ class BeamSearchRunner:
         self._next_sequence = workspace.next_sequence[workspace_index]
         self._kv_capacity = first.shape[3]
         self._kv_grid = (layers * width * first.shape[2],)
+        slot_off = session.slot * first.stride(0) * first.element_size()
+        aux_k_addr = aux.data_ptr()
+        aux_v_addr = context.aux_value_buf.data_ptr()
+        self._kv_pool_addrs = tuple(
+            t.data_ptr() for pool in context.pools for t in (pool.unshared_key, pool.unshared_value)
+        )
+        self._kv_pool_strides = first.stride()
+        self._kv_aux_strides = aux.stride()
         self._kv_args = (
             context.pool_key_ptrs,
             context.pool_value_ptrs,
-            aux.data_ptr(),
-            context.aux_value_buf.data_ptr(),
-            session.slot * first.stride(0) * first.element_size(),
+            aux_k_addr,
+            aux_v_addr,
+            slot_off,
             width,
             self._state["num_decode_steps"],
         )
@@ -174,8 +188,46 @@ class BeamSearchRunner:
             execute=self._scratch["reorder"],
             DEVICE_STEPS=True,
         )
+        self._kv_vec4_kwargs: dict[str, Any] | None = None
+        self._refresh_kv_vec4(first.shape[4], first.shape[2], slot_off, aux_k_addr, aux_v_addr)
         self._session_reset: tuple[Any, ...] | None = None
         self._scratch_owner = scratch
+
+    def _refresh_kv_vec4(
+        self, head_dim: int, num_heads: int, slot_off: int, aux_k_addr: int, aux_v_addr: int
+    ) -> None:
+        if can_use_vec4_kv_reorder(
+            head_dim,
+            slot_off,
+            self._kv_pool_strides,
+            self._kv_aux_strides,
+            aux_k_addr,
+            aux_v_addr,
+            self._kv_pool_addrs,
+        ):
+            self._kv_vec4_kwargs = build_vec4_kv_reorder_kwargs(
+                head_dim,
+                num_heads,
+                self._kv_pool_strides,
+                self._kv_aux_strides,
+                active_mask=self._state["active_mask"],
+                execute=self._scratch["reorder"],
+                device_steps=True,
+            )
+        else:
+            self._kv_vec4_kwargs = None
+
+    def _reorder_kv(self) -> None:
+        if self._kv_vec4_kwargs is not None:
+            _select_kv_gather_vec4_kernel[self._kv_grid](
+                *self._kv_args, self._state["parent_ids"], **self._kv_vec4_kwargs
+            )
+            _select_kv_scatter_vec4_kernel[self._kv_grid](*self._kv_args, **self._kv_vec4_kwargs)
+        else:
+            _select_kv_gather_kernel[self._kv_grid](
+                *self._kv_args, self._state["parent_ids"], **self._kv_kwargs
+            )
+            _select_kv_scatter_kernel[self._kv_grid](*self._kv_args, **self._kv_kwargs)
 
     def rebind_session(self, session: BeamSearchSession) -> None:
         """Bind an admitted session after release, retaining fixed tensor views.
@@ -190,11 +242,13 @@ class BeamSearchRunner:
         if session.slot != self.session.slot:
             first = session.context.pools[0].unshared_key
             args = self._kv_args
+            slot_off = session.slot * first.stride(0) * first.element_size()
             self._kv_args = (
                 *args[:4],
-                session.slot * first.stride(0) * first.element_size(),
+                slot_off,
                 *args[5:],
             )
+            self._refresh_kv_vec4(first.shape[4], first.shape[2], slot_off, args[2], args[3])
         self.session = session
         self._closed = False
 
@@ -243,11 +297,31 @@ class BeamSearchRunner:
         """Initialize once from one GPU parent row; generated values stay on GPU."""
         self._advance(token_ids, logprobs, valid_mask, prefill=True)
 
+    def capture_radix_selection(self) -> None:
+        """Bind a decode selection graph to the startup workspace row."""
+        workspace = self.workspace
+        scratch = workspace.radix_scratch
+        row = self.workspace_index
+        if scratch is not None and row not in workspace.radix_graphs:
+            graph = BeamRadixSelectionGraph.capture(
+                self._scratch["parent_scores"],
+                workspace.topk_scores[row],
+                self._scratch["selection_mask"],
+                scratch,
+            )
+            if graph is not None:
+                workspace.radix_graphs[row] = graph
+
     def advance(
-        self, token_ids: torch.Tensor, logprobs: torch.Tensor, valid_mask: torch.Tensor
+        self,
+        token_ids: torch.Tensor,
+        logprobs: torch.Tensor,
+        valid_mask: torch.Tensor,
+        *,
+        final_decode: bool = False,
     ) -> None:
-        """Advance one Decode round; all runtime decisions are device-side."""
-        self._advance(token_ids, logprobs, valid_mask, prefill=False)
+        """Advance one Decode round, checking the final-stage hint on device."""
+        self._advance(token_ids, logprobs, valid_mask, prefill=False, final_decode=final_decode)
 
     def reset(self) -> None:
         """Reuse this row after the caller has ordered all prior consumers.
@@ -438,6 +512,7 @@ class BeamSearchRunner:
         valid_mask: torch.Tensor,
         *,
         prefill: bool,
+        final_decode: bool = False,
     ) -> None:
         if self._closed:
             raise RuntimeError("Beam runner's session has been released")
@@ -516,6 +591,7 @@ class BeamSearchRunner:
             CAPACITY=self.state.completed_capacity,
             KV_CAPACITY=self._kv_capacity,
             PREFILL=prefill,
+            FINAL_DECODE=final_decode,
         )
         if prefill and candidate_width == width:
             bootstrap_beam_outputs_out(
@@ -533,18 +609,37 @@ class BeamSearchRunner:
                 compact_input=True,
                 reuse_ordered_candidates=True,
             )
-        else:
-            selected_scores, selected_flat, stride = _hierarchical_topk_out(
-                w["parent_scores"],
-                logprobs,
-                w["selection_mask"],
-                1,
-                rows,
-                candidate_width,
-                width,
-                self.workspace.selection_scratch,
-                mask_invalid_indices=True,
-            )
+        elif not final_decode:
+            select_inputs = (w["parent_scores"], logprobs, w["selection_mask"])
+            radix_scratch = self.workspace.radix_scratch
+            if not prefill and radix_scratch is not None:
+                graph = self.workspace.radix_graphs.get(self.workspace_index)
+                selected = (
+                    graph.replay(*select_inputs, selection_width=width)
+                    if graph is not None
+                    else None
+                )
+                if selected is None:
+                    selected = beam_radix_topk_out(
+                        *select_inputs,
+                        1,
+                        rows,
+                        candidate_width,
+                        width,
+                        radix_scratch,
+                        mask_invalid_indices=True,
+                    )
+            else:
+                selected = _hierarchical_topk_out(
+                    *select_inputs,
+                    1,
+                    rows,
+                    candidate_width,
+                    width,
+                    self.workspace.selection_scratch,
+                    mask_invalid_indices=True,
+                )
+            selected_scores, selected_flat, stride = selected
             _group_beam_outputs_kernel[(1,)](
                 selected_scores,
                 selected_flat,
@@ -580,20 +675,21 @@ class BeamSearchRunner:
             PREFILL=prefill,
         )
         extent = self.state.sequence.shape[2]
-        ops._stage_sequence_kernel[(width,)](
-            s["sequence"],
-            self._selected_tokens,
-            self._selected_parents,
-            self._selected_flat,
-            self._next_sequence,
-            s["num_generated_tokens"],
-            w["execute"],
-            WIDTH=width,
-            SEQUENCE_STRIDE=extent,
-            OUT_STRIDE=self.workspace.max_decode_steps,
-            BLOCK=triton.next_power_of_2(extent),
-            PREFILL=prefill,
-        )
+        if not final_decode:
+            ops._stage_sequence_kernel[(width,)](
+                s["sequence"],
+                self._selected_tokens,
+                self._selected_parents,
+                self._selected_flat,
+                self._next_sequence,
+                s["num_generated_tokens"],
+                w["execute"],
+                WIDTH=width,
+                SEQUENCE_STRIDE=extent,
+                OUT_STRIDE=self.workspace.max_decode_steps,
+                BLOCK=triton.next_power_of_2(extent),
+                PREFILL=prefill,
+            )
         ops._commit_beams_kernel[(width,)](
             self._selected_tokens,
             self._selected_parents,
@@ -615,12 +711,10 @@ class BeamSearchRunner:
             NEXT_STRIDE=self.workspace.max_decode_steps,
             BLOCK=triton.next_power_of_2(extent),
             PREFILL=prefill,
+            FINAL_DECODE=final_decode,
         )
-        if not prefill:
-            _select_kv_gather_kernel[self._kv_grid](
-                *self._kv_args, s["parent_ids"], **self._kv_kwargs
-            )
-            _select_kv_scatter_kernel[self._kv_grid](*self._kv_args, **self._kv_kwargs)
+        if not prefill and not final_decode:
+            self._reorder_kv()
         ops._commit_step_kernel[(1,)](
             s["active_mask"],
             s["num_generated_tokens"],
@@ -741,12 +835,14 @@ class BeamBatchSearchRunner:
         )
         self.assert_layout(candidates.layout)
         width = self.state.beam_width
+        final_decode = candidates.layout.stage_index + 1 == self.state.max_new_tokens
         for index, runner in enumerate(self.runners):
             rows = slice(index * width, (index + 1) * width)
             runner.advance(
                 candidates.token_ids[rows],
                 candidates.logprobs[rows],
                 candidates.valid_mask[rows],
+                final_decode=final_decode,
             )
 
     def end_session(self, consumer_done: torch.Event | None = None) -> None:

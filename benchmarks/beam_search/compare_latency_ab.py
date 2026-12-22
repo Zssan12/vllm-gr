@@ -45,11 +45,6 @@ def verify_workload(repo_root: Path, base_sha: str, candidate_sha: str) -> None:
     git = ["git", "-C", str(repo_root)]
     validator = "benchmarks/beam_search/sid_validation.py"
     base_validator = f"{base_sha}:{validator}"
-    if subprocess.run(
-        [*git, "cat-file", "-e", base_validator], stderr=subprocess.DEVNULL
-    ).returncode:
-        # The base checkout may predate the benchmark file rename.
-        base_validator = f"{base_sha}:benchmarks/beam_search/v1_sid_validation.py"
     validator_diff = subprocess.run(
         [
             *git,
@@ -77,7 +72,9 @@ def read_json(path: Path) -> dict[str, Any]:
     return value
 
 
-def artifact_workload_digest(root: Path, setup: dict[str, Any]) -> str:
+def artifact_workload_digest(
+    root: Path, setup: dict[str, Any], *, artifact_path: Path | None = None
+) -> str:
     """Hash the constraint-table workload while ignoring tokenizer identity.
 
     A vLLM upgrade can change the tokenizer's serialized state without changing
@@ -88,12 +85,12 @@ def artifact_workload_digest(root: Path, setup: dict[str, Any]) -> str:
     """
     from safetensors import SafetensorError, safe_open
 
-    path = root / "constraint_table.safetensors"
+    path = artifact_path if artifact_path is not None else root / "constraint_table.safetensors"
     try:
         with path.open("rb") as stream:
             actual_digest = "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest()
     except FileNotFoundError as exc:
-        raise ValueError(f"missing constraint_table.safetensors in {root}") from exc
+        raise ValueError(f"missing {path.name} in {path.parent}") from exc
     expected_digest = setup.get("artifact_digest")
     if expected_digest != actual_digest:
         raise ValueError(f"artifact digest mismatch in {root}")
@@ -140,6 +137,8 @@ def measured_cases(
         raise ValueError(f"wrong {mode} case count in {root}")
     by_count = {}
     for case in cases:
+        if not isinstance(case, dict):
+            raise ValueError(f"unexpected {mode} case type in {root}")
         count = case.get("batch_size" if mode == "offline" else "concurrency")
         if case.get("mode") != mode or count not in COUNTS or count in by_count:
             raise ValueError(f"unexpected or duplicate {mode} B/C={count} in {root}")
@@ -185,7 +184,10 @@ def compare(base_root: Path, pr_root: Path, base_sha: str, pr_sha: str) -> tuple
     base_setup = setups[base_roots[0]]
     for root, _ in runs[1:]:
         setup = setups[root]
-        if any(base_setup.get(key) != setup.get(key) for key in CROSS_RUNTIME_SETUP_KEYS):
+        if any(
+            base_setup.get(key) != setup.get(key)
+            for key in (*CROSS_RUNTIME_SETUP_KEYS, "timing_protocol")
+        ):
             raise ValueError(f"benchmark settings differ in {root}")
     for side_roots in (base_roots, pr_roots):
         first_setup = setups[side_roots[0]]
